@@ -1,0 +1,16 @@
+# Runtime state, private data and secrets
+/config/
+/logs/
+/workspace/
+/backups/
+/media/
+.env
+.env.*
+*.key
+*.pem
+*.token
+*.log
+*.jsonl
+__pycache__/
+*.pyc
+.venv/
