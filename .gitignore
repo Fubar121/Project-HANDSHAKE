@@ -1,16 +1,11 @@
-# Runtime state, private data and secrets
-/config/
-/logs/
-/workspace/
-/backups/
-/media/
-.env
-.env.*
-*.key
-*.pem
-*.token
-*.log
-*.jsonl
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
+config/
+logs/
+runtime/
+workshop-private/
+workspace/
+development/
+*.tmp
+*.log

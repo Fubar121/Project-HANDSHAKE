@@ -1,3 +1,4 @@
-# Dependency versions are not locked until the tested Windows versions are recorded.
 mcp
 Pillow
+comtypes
+pywin32
