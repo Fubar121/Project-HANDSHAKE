@@ -8,6 +8,7 @@ from pathlib import Path
 
 from authorization import authorization_mutex, rotate_epoch
 from session_auth import DEFAULT_MINUTES, SESSION_MINUTES, SessionAuth
+from voice_control import VOICE_SESSION_MINUTES, VoiceAuth, list_capture_devices
 
 
 class Controls:
@@ -27,6 +28,7 @@ class Controls:
         self.arm = self.sessions.legacy_arm
         self.he = self.sessions.hands_epoch
         self.ve = self.sessions.vision_epoch
+        self.voice = VoiceAuth(self.config, clock=clock)
 
     def _record(self, event: str, **extra):
         entry = {
@@ -79,6 +81,19 @@ class Controls:
         self.sessions.disable_vision()
         self._record("vision_disabled")
 
+    def start_voice(self, mode: str = "wake", minutes: int = 15):
+        if mode not in ("ptt", "wake"):
+            raise RuntimeError("Choose 'ptt' or 'wake'.")
+        if type(minutes) is not int or minutes not in VOICE_SESSION_MINUTES:
+            raise RuntimeError("Choose 15, 30, or 60 minutes.")
+        grant = self.voice.enable(mode=mode, minutes=minutes)
+        self._record("voice_session_started", voice_mode=mode, minutes=minutes)
+        return grant
+
+    def disable_voice(self):
+        self.voice.disable()
+        self._record("voice_disabled")
+
     def disable_workshop(self):
         failures = []
         try:
@@ -107,6 +122,7 @@ class Controls:
 
         for stop in (self.hs, self.vs, self.ds):
             attempt(stop.name, lambda p=stop: self._flag(p))
+        attempt("voice", self.voice.disable)
         try:
             with self.mutex(self.config, name=self.workshop_mutex):
                 attempt("developer.disabled", lambda: self._flag(self.ds))
@@ -149,13 +165,25 @@ class Controls:
             vision = "INACTIVE (no active session)"
 
         workshop = "STOPPED" if self.ds.exists() else "ACTIVE (check Workshop console)"
+        v = self.voice.summary()
+        mic = list_capture_devices()
+        mic_note = f"{mic['device_count']} mic(s)" if mic["capture_available"] else "no mic"
+        if v["voice_disabled"]:
+            voice = f"DISABLED ({mic_note}) | Kill Hotkey: Ctrl+Alt+K"
+        elif v["voice_active"]:
+            voice = f"{v['voice_mode'].upper()} ACTIVE | {self._fmt(v['voice_seconds_remaining'])} left | {mic_note}"
+        else:
+            voice = f"INACTIVE ({mic_note}) | Kill Hotkey: Ctrl+Alt+K"
         return {
             "hands": hands,
             "vision": vision,
             "workshop": workshop,
+            "voice": voice,
             "hands_active": summary["hands_enabled"],
             "vision_active": summary["vision_enabled"],
+            "voice_active": v["voice_active"],
             "hands_disabled": summary["hands_disabled"],
             "vision_disabled": summary["vision_disabled"],
+            "voice_disabled": v["voice_disabled"],
             "workshop_stopped": self.ds.exists(),
         }

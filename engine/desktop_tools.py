@@ -26,6 +26,7 @@ from desktop_awareness import observe as observe_controls
 from desktop_awareness import run_worker as run_controls_worker
 from focus_guard import FocusTelemetry, capture_foreground_info, run_with_focus_recovery
 from semantic_control_plan import make_plan, preview as preview_control, revalidate
+from voice_control import VoiceAuth, list_capture_devices
 
 VISION_LOCK = threading.Lock()
 
@@ -183,8 +184,11 @@ def register(mcp, auth, audit, version: str):
                 "calculator_semantic": True,
                 "focus_theft_detection": True,
                 "bounded_focus_recovery": True,
+                "voice_push_to_talk": True,
+                "hardware_kill_hotkey": True,
             },
             "focus_telemetry": telemetry.summary(),
+            "voice": {**VoiceAuth(auth.config).summary(), **list_capture_devices()},
         }
 
     # ---- Vision tools (require active VISION session grant) ----

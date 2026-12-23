@@ -18,6 +18,7 @@ import power_tools
 import win32_native as w32
 from developer_mode import Workshop, register as register_workshop
 from session_auth import SessionAuth
+from voice_control import VoiceAuth, list_capture_devices
 
 VERSION = "0.7.0-freefall"
 AUTHORIZATION_BUILD = "HS-038-FREEFALL"
@@ -31,6 +32,7 @@ LOG.parent.mkdir(parents=True, exist_ok=True)
 
 mcp = FastMCP("HANDSHAKE")
 AUTH = SessionAuth(CONFIG)
+VOICE_AUTH = VoiceAuth(CONFIG)
 WORKSHOP = Workshop(ROOT)
 
 
@@ -126,11 +128,14 @@ def engine_status() -> dict:
     audit("engine_status")
     workshop_status = WORKSHOP.status()
     sessions = AUTH.summary()
+    voice_status = VOICE_AUTH.summary()
+    mic_status = list_capture_devices()
     return {
         "version": VERSION,
         "mode": "FREEFALL_SESSION",
         "authorization_build": AUTHORIZATION_BUILD,
         "sessions": sessions,
+        "voice": {**voice_status, **mic_status},
         "workshop": workshop_status,
         "audit_logging": True,
         "system_information": True,
@@ -152,6 +157,9 @@ def engine_status() -> dict:
             "clipboard_access": True,
             "focus_theft_detection": True,
             "bounded_focus_recovery": True,
+            "voice_push_to_talk": True,
+            "voice_wake_word": True,
+            "hardware_kill_hotkey": True,
             "web_search_and_fetch": True,
             "message_drafts": True,
             "local_file_search": True,
@@ -213,6 +221,7 @@ def main():
 
     # Fail-closed startup: previous sessions never survive engine restart.
     AUTH.clear_on_startup()
+    VOICE_AUTH.clear_on_startup()
     WORKSHOP.local_stop()
     audit("engine:startup_disarmed")
     mcp.run(transport="stdio")

@@ -696,15 +696,11 @@ def send_unicode_text(hwnd, text: str, check_revoked, enter: bool = False, start
             up.data.ki.dwFlags = 0x0004 | 0x0002
         if USER32.SendInput(1, ctypes.byref(down), ctypes.sizeof(NativeInput)) != 1:
             raise RuntimeError("Keyboard input failed.")
-        dwell_s = 0.003 if delay_s else 0.001
-        try:
-            time.sleep(dwell_s)
-        finally:
-            USER32.SendInput(1, ctypes.byref(up), ctypes.sizeof(NativeInput))
+        # Release immediately before any OS scheduler sleep so WinUI3 never triggers key auto-repeat under capture load.
+        USER32.SendInput(1, ctypes.byref(up), ctypes.sizeof(NativeInput))
         idx += 1
-        rem_delay = delay_s - dwell_s
-        if rem_delay > 0:
-            time.sleep(rem_delay)
+        pace_s = max(0.004, delay_s) if delay_s else 0.001
+        time.sleep(pace_s)
     if enter:
         check_revoked()
         if USER32.GetForegroundWindow() != hwnd:
