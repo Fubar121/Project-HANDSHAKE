@@ -24,6 +24,7 @@ from calculator_semantic import plan as calc_plan
 from calculator_semantic import read_keypad
 from desktop_awareness import observe as observe_controls
 from desktop_awareness import run_worker as run_controls_worker
+from focus_guard import FocusTelemetry, capture_foreground_info, run_with_focus_recovery
 from semantic_control_plan import make_plan, preview as preview_control, revalidate
 
 VISION_LOCK = threading.Lock()
@@ -59,6 +60,8 @@ def _find_window(hwnd=None, title_contains: str = "", exe: str = "") -> int:
 
 
 def register(mcp, auth, audit, version: str):
+    telemetry = FocusTelemetry(audit_fn=audit)
+
     def vision_check(epoch: str):
         if auth.vision_revoked(epoch=epoch):
             raise RuntimeError("VISION session revoked or expired.")
@@ -66,6 +69,37 @@ def register(mcp, auth, audit, version: str):
     def hands_check(epoch: str, exe_name: str | None = None):
         if auth.hands_revoked(epoch=epoch, exe_name=exe_name):
             raise RuntimeError("HANDS session revoked or expired.")
+
+    def _inspect_thief() -> dict:
+        return capture_foreground_info(
+            lambda: int(w32.USER32.GetForegroundWindow() or 0),
+            lambda h: bool(w32.USER32.IsWindow(h)),
+            w32.window_pid,
+            w32.process_path,
+            w32.window_title,
+        )
+
+    def _resolve_target(target_hwnd: int = 0, target_exe: str = "", target_title_contains: str = "", auto_recover: bool = False):
+        if target_hwnd or target_exe or target_title_contains:
+            hwnd = _find_window(hwnd=target_hwnd or None, title_contains=target_title_contains, exe=target_exe)
+            pid = w32.window_pid(hwnd)
+            exe = w32.process_path(pid)
+            if target_exe and exe.name.casefold() != target_exe.casefold():
+                raise RuntimeError(f"Resolved window exe {exe.name!r} does not match target_exe {target_exe!r}.")
+            if int(w32.USER32.GetForegroundWindow() or 0) != hwnd:
+                w32.focus_window(hwnd, verify=True)
+            bounds = w32.window_bounds(hwnd)
+            return int(hwnd), int(pid), str(exe), exe.name, bounds
+        return w32.foreground_target()
+
+    def _acquire_bound_focus(hwnd: int, expected_exe: str) -> dict:
+        if not w32.USER32.IsWindow(hwnd):
+            raise RuntimeError("Target window closed before recovery.")
+        pid = w32.window_pid(hwnd)
+        actual_exe = w32.process_path(pid).name
+        if actual_exe.casefold() != expected_exe.casefold():
+            raise RuntimeError(f"Target window process changed ({actual_exe!r} != {expected_exe!r}).")
+        return w32.focus_window(hwnd, verify=True)
 
     def _observe_foreground(epoch: str):
         return observe_controls(
@@ -147,7 +181,10 @@ def register(mcp, auth, audit, version: str):
                 "allowlisted_app_launch": True,
                 "notepad_write": True,
                 "calculator_semantic": True,
+                "focus_theft_detection": True,
+                "bounded_focus_recovery": True,
             },
+            "focus_telemetry": telemetry.summary(),
         }
 
     # ---- Vision tools (require active VISION session grant) ----
@@ -254,114 +291,251 @@ def register(mcp, auth, audit, version: str):
     # ---- Generalized Freefall HANDS tools (require active HANDS session grant) ----
 
     @mcp.tool()
-    def desktop_click(label: str, role: str, button: str = "left", double: bool = False, smooth: bool = False) -> dict:
-        """Semantically locate and click a visible control in the foreground window by exact label and role."""
+    def desktop_click(
+        label: str,
+        role: str,
+        button: str = "left",
+        double: bool = False,
+        smooth: bool = False,
+        target_hwnd: int = 0,
+        target_exe: str = "",
+        target_title_contains: str = "",
+        auto_recover: bool = False,
+        max_recoveries: int = 2,
+    ) -> dict:
+        """Semantically locate and click a visible control in the target/foreground window by exact label and role."""
         audit("desktop_click:requested")
         _acquire_lock()
         try:
-            target = w32.foreground_target()
-            hwnd, pid, _, exe_name, bounds = target
+            target0 = _resolve_target(target_hwnd, target_exe, target_title_contains, auto_recover)
+            hwnd, pid, _, exe_name, _ = target0
             grant = auth.require_hands(exe_name=exe_name)
 
-            def checkpoint():
+            def check_auth():
                 hands_check(grant["epoch"], exe_name)
-                if w32.foreground_target() != target:
-                    raise RuntimeError("Foreground window identity or geometry changed.")
 
-            snapshot = run_controls_worker(target, checkpoint)
-            plan = make_plan(target, snapshot, label, role)
-            x0, y0, x1, y1 = plan.control.bounds
-            cx, cy = (x0 + x1 - 1) // 2, (y0 + y1 - 1) // 2
-            # Revalidate control snapshot immediately before clicking.
-            checkpoint()
-            revalidate(plan, target, run_controls_worker(target, checkpoint))
-            w32.send_click_at(hwnd, cx, cy, checkpoint, button=button, double=double, smooth=smooth)
+            def exec_click(_offset: int) -> dict:
+                target = (hwnd, pid, target0[2], exe_name, w32.window_bounds(hwnd))
+
+                def checkpoint():
+                    check_auth()
+                    if w32.foreground_target() != target:
+                        raise RuntimeError("Foreground window identity or geometry changed.")
+
+                snapshot = run_controls_worker(target, checkpoint)
+                plan = make_plan(target, snapshot, label, role)
+                x0, y0, x1, y1 = plan.control.bounds
+                cx, cy = (x0 + x1 - 1) // 2, (y0 + y1 - 1) // 2
+                checkpoint()
+                revalidate(plan, target, run_controls_worker(target, checkpoint))
+                w32.send_click_at(hwnd, cx, cy, checkpoint, button=button, double=double, smooth=smooth)
+                return {
+                    "status": "CLICK_DISPATCHED",
+                    "application": exe_name,
+                    "label": plan.control.label,
+                    "role": plan.control.role,
+                    "button": button,
+                    "double": double,
+                    "point": [cx, cy],
+                }
+
+            result = run_with_focus_recovery(
+                action_name="desktop_click",
+                target_hwnd=hwnd,
+                target_exe=exe_name,
+                acquire_focus=lambda h: _acquire_bound_focus(h, exe_name),
+                check_auth=check_auth,
+                execute_fn=exec_click,
+                inspect_thief=_inspect_thief,
+                telemetry=telemetry,
+                auto_recover=auto_recover,
+                max_recoveries=max_recoveries,
+            )
             audit("desktop_click:dispatched")
-            return {
-                "status": "CLICK_DISPATCHED",
-                "application": exe_name,
-                "label": plan.control.label,
-                "role": plan.control.role,
-                "button": button,
-                "double": double,
-                "point": [cx, cy],
-            }
+            return result
         finally:
             VISION_LOCK.release()
 
     @mcp.tool()
-    def desktop_click_point(x: int, y: int, button: str = "left", double: bool = False, smooth: bool = False) -> dict:
-        """Click screen coordinates inside the active foreground window (verified unobscured)."""
+    def desktop_click_point(
+        x: int,
+        y: int,
+        button: str = "left",
+        double: bool = False,
+        smooth: bool = False,
+        target_hwnd: int = 0,
+        target_exe: str = "",
+        target_title_contains: str = "",
+        auto_recover: bool = False,
+        max_recoveries: int = 2,
+    ) -> dict:
+        """Click screen coordinates inside the active/bound target window (verified unobscured)."""
         audit("desktop_click_point:requested")
         _acquire_lock()
         try:
-            target = w32.foreground_target()
-            hwnd, _, _, exe_name, bounds = target
+            target0 = _resolve_target(target_hwnd, target_exe, target_title_contains, auto_recover)
+            hwnd, _, _, exe_name, bounds0 = target0
             grant = auth.require_hands(exe_name=exe_name)
-            left, top, w, h = bounds
+            left, top, w, h = bounds0
             if not (left <= x < left + w and top <= y < top + h):
                 raise RuntimeError("Coordinates are outside the foreground window.")
 
-            def checkpoint():
+            def check_auth():
                 hands_check(grant["epoch"], exe_name)
-                if w32.foreground_target() != target:
-                    raise RuntimeError("Foreground window changed.")
 
-            w32.send_click_at(hwnd, x, y, checkpoint, button=button, double=double, smooth=smooth)
+            def exec_point(_offset: int) -> dict:
+                target = (hwnd, target0[1], target0[2], exe_name, bounds0)
+
+                def checkpoint():
+                    check_auth()
+                    if w32.foreground_target() != target:
+                        raise RuntimeError("Foreground window changed.")
+
+                w32.send_click_at(hwnd, x, y, checkpoint, button=button, double=double, smooth=smooth)
+                return {"status": "CLICK_DISPATCHED", "application": exe_name, "point": [x, y], "button": button, "double": double}
+
+            result = run_with_focus_recovery(
+                action_name="desktop_click_point",
+                target_hwnd=hwnd,
+                target_exe=exe_name,
+                acquire_focus=lambda h: _acquire_bound_focus(h, exe_name),
+                check_auth=check_auth,
+                execute_fn=exec_point,
+                inspect_thief=_inspect_thief,
+                telemetry=telemetry,
+                auto_recover=auto_recover,
+                max_recoveries=max_recoveries,
+            )
             audit("desktop_click_point:dispatched")
-            return {"status": "CLICK_DISPATCHED", "application": exe_name, "point": [x, y], "button": button, "double": double}
+            return result
         finally:
             VISION_LOCK.release()
 
     @mcp.tool()
-    def desktop_type(text: str, enter: bool = False) -> dict:
-        """Type Unicode text into the focused control of the foreground window."""
+    def desktop_type(
+        text: str,
+        enter: bool = False,
+        target_hwnd: int = 0,
+        target_exe: str = "",
+        target_title_contains: str = "",
+        auto_recover: bool = False,
+        max_recoveries: int = 2,
+        char_delay_ms: int = 0,
+    ) -> dict:
+        """Type Unicode text into the focused/bound target window with optional focus recovery."""
         audit("desktop_type:requested")
         _acquire_lock()
         try:
-            target = w32.foreground_target()
+            target = _resolve_target(target_hwnd, target_exe, target_title_contains, auto_recover)
             hwnd, _, _, exe_name, _ = target
             grant = auth.require_hands(exe_name=exe_name)
 
-            def checkpoint():
+            def check_auth():
                 hands_check(grant["epoch"], exe_name)
-                if int(w32.USER32.GetForegroundWindow()) != hwnd:
-                    raise RuntimeError("Foreground window changed.")
 
-            w32.send_unicode_text(hwnd, text, checkpoint, enter=enter)
+            def exec_type(offset: int) -> dict:
+                w32.send_unicode_text(hwnd, text, check_auth, enter=enter, start_index=offset, char_delay_ms=char_delay_ms)
+                return {"status": "TYPED", "application": exe_name, "characters": len(text), "enter": enter}
+
+            result = run_with_focus_recovery(
+                action_name="desktop_type",
+                target_hwnd=hwnd,
+                target_exe=exe_name,
+                acquire_focus=lambda h: _acquire_bound_focus(h, exe_name),
+                check_auth=check_auth,
+                execute_fn=exec_type,
+                inspect_thief=_inspect_thief,
+                telemetry=telemetry,
+                auto_recover=auto_recover,
+                max_recoveries=max_recoveries,
+            )
             audit("desktop_type:dispatched")
-            return {"status": "TYPED", "application": exe_name, "characters": len(text), "enter": enter}
+            return result
         finally:
             VISION_LOCK.release()
 
     @mcp.tool()
-    def desktop_hotkey(keys: list[str]) -> dict:
+    def desktop_hotkey(
+        keys: list[str],
+        target_hwnd: int = 0,
+        target_exe: str = "",
+        target_title_contains: str = "",
+        auto_recover: bool = False,
+        max_recoveries: int = 2,
+    ) -> dict:
         """Send a key chord (1-4 keys, e.g. ['ctrl', 's'] or ['enter']) with guaranteed key release."""
         audit("desktop_hotkey:requested")
         _acquire_lock()
         try:
-            _, _, _, exe_name, _ = w32.foreground_target()
+            target = _resolve_target(target_hwnd, target_exe, target_title_contains, auto_recover)
+            hwnd, _, _, exe_name, _ = target
             grant = auth.require_hands(exe_name=exe_name)
-            w32.send_hotkey(keys, lambda: hands_check(grant["epoch"], exe_name))
+
+            def check_auth():
+                hands_check(grant["epoch"], exe_name)
+
+            def exec_hotkey(_offset: int) -> dict:
+                w32.send_hotkey(keys, check_auth, hwnd=hwnd)
+                return {"status": "HOTKEY_DISPATCHED", "application": exe_name, "keys": [k.lower() for k in keys]}
+
+            result = run_with_focus_recovery(
+                action_name="desktop_hotkey",
+                target_hwnd=hwnd,
+                target_exe=exe_name,
+                acquire_focus=lambda h: _acquire_bound_focus(h, exe_name),
+                check_auth=check_auth,
+                execute_fn=exec_hotkey,
+                inspect_thief=_inspect_thief,
+                telemetry=telemetry,
+                auto_recover=auto_recover,
+                max_recoveries=max_recoveries,
+            )
             audit("desktop_hotkey:dispatched")
-            return {"status": "HOTKEY_DISPATCHED", "application": exe_name, "keys": [k.lower() for k in keys]}
+            return result
         finally:
             VISION_LOCK.release()
 
     @mcp.tool()
-    def desktop_scroll(delta_y: int = 0, delta_x: int = 0) -> dict:
-        """Scroll vertically and/or horizontally in the foreground window (wheel notches)."""
+    def desktop_scroll(
+        delta_y: int = 0,
+        delta_x: int = 0,
+        target_hwnd: int = 0,
+        target_exe: str = "",
+        target_title_contains: str = "",
+        auto_recover: bool = False,
+        max_recoveries: int = 2,
+    ) -> dict:
+        """Scroll vertically and/or horizontally in the foreground/bound window (wheel notches)."""
         audit("desktop_scroll:requested")
         _acquire_lock()
         try:
-            target = w32.foreground_target()
+            target = _resolve_target(target_hwnd, target_exe, target_title_contains, auto_recover)
             hwnd, _, _, exe_name, _ = target
             grant = auth.require_hands(exe_name=exe_name)
             if not (-20 <= delta_y <= 20 and -20 <= delta_x <= 20):
                 raise RuntimeError("Scroll deltas must be between -20 and 20.")
-            w32.send_scroll(hwnd, delta_y, delta_x, lambda: hands_check(grant["epoch"], exe_name))
+
+            def check_auth():
+                hands_check(grant["epoch"], exe_name)
+
+            def exec_scroll(_offset: int) -> dict:
+                w32.send_scroll(hwnd, delta_y, delta_x, check_auth)
+                return {"status": "SCROLLED", "application": exe_name, "delta_y": delta_y, "delta_x": delta_x}
+
+            result = run_with_focus_recovery(
+                action_name="desktop_scroll",
+                target_hwnd=hwnd,
+                target_exe=exe_name,
+                acquire_focus=lambda h: _acquire_bound_focus(h, exe_name),
+                check_auth=check_auth,
+                execute_fn=exec_scroll,
+                inspect_thief=_inspect_thief,
+                telemetry=telemetry,
+                auto_recover=auto_recover,
+                max_recoveries=max_recoveries,
+            )
             audit("desktop_scroll:dispatched")
-            return {"status": "SCROLLED", "application": exe_name, "delta_y": delta_y, "delta_x": delta_x}
+            return result
         finally:
             VISION_LOCK.release()
 
@@ -377,9 +551,18 @@ def register(mcp, auth, audit, version: str):
             exe_name = w32.process_path(pid).name
             grant = auth.require_hands(exe_name=exe_name)
             hands_check(grant["epoch"], exe_name)
-            w32.window_action(target_hwnd, action, x=x, y=y, width=width, height=height)
+            focus_meta = w32.window_action(target_hwnd, action, x=x, y=y, width=width, height=height)
             audit("desktop_window:" + action)
-            return {"status": "OK", "action": action, "hwnd": target_hwnd, "exe": exe_name, "title": w32.window_title(target_hwnd)}
+            return {
+                "status": "OK",
+                "action": action,
+                "hwnd": target_hwnd,
+                "exe": exe_name,
+                "title": w32.window_title(target_hwnd),
+                "focus_verified": bool(focus_meta.get("verified", True)),
+                "focus_elapsed_ms": focus_meta.get("elapsed_ms", 0.0),
+                "used_attach_thread": bool(focus_meta.get("used_attach_thread", False)),
+            }
         finally:
             VISION_LOCK.release()
 

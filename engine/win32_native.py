@@ -55,6 +55,20 @@ class NativeInput(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("data", InputUnion)]
 
 
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
 ENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 # Function signatures
@@ -122,6 +136,13 @@ USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 USER32.GetAsyncKeyState.restype = ctypes.c_short
 USER32.GetSystemMetrics.argtypes = [ctypes.c_int]
 USER32.GetSystemMetrics.restype = ctypes.c_int
+USER32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+USER32.AttachThreadInput.restype = wintypes.BOOL
+USER32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+USER32.GetGUIThreadInfo.restype = wintypes.BOOL
+
+KERNEL32.GetCurrentThreadId.argtypes = []
+KERNEL32.GetCurrentThreadId.restype = wintypes.DWORD
 
 KERNEL32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 KERNEL32.OpenProcess.restype = wintypes.HANDLE
@@ -268,28 +289,92 @@ def list_visible_windows(limit: int = 40) -> list[dict]:
     return results
 
 
-def focus_window(hwnd: int):
+class ForegroundChangedError(RuntimeError):
+    """Raised when foreground focus shifts away from the target window mid-action."""
+
+    def __init__(self, message: str, chars_sent: int = 0, enter_pending: bool = False):
+        super().__init__(message)
+        self.chars_sent = int(chars_sent)
+        self.enter_pending = bool(enter_pending)
+
+
+def focus_window(hwnd: int, verify: bool = False, timeout_ms: int = 450) -> dict:
+    """Restore/focus hwnd with AttachThreadInput handoff when blocked and optional verification."""
     if not USER32.IsWindow(hwnd):
         raise RuntimeError("Window no longer exists.")
+    started = time.perf_counter()
     if USER32.IsIconic(hwnd):
         USER32.ShowWindow(hwnd, 9)  # SW_RESTORE
     USER32.BringWindowToTop(hwnd)
     USER32.SetForegroundWindow(hwnd)
 
+    used_attach = False
+    if USER32.GetForegroundWindow() != hwnd:
+        cur_tid = KERNEL32.GetCurrentThreadId()
+        fg_hwnd = USER32.GetForegroundWindow()
+        fg_tid = USER32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        tgt_tid = USER32.GetWindowThreadProcessId(hwnd, None)
+        attached = []
+        try:
+            for tid in (fg_tid, tgt_tid):
+                if tid and tid != cur_tid and tid not in attached:
+                    if USER32.AttachThreadInput(cur_tid, tid, True):
+                        attached.append(tid)
+                        used_attach = True
+            USER32.BringWindowToTop(hwnd)
+            USER32.SetForegroundWindow(hwnd)
+        finally:
+            for tid in reversed(attached):
+                USER32.AttachThreadInput(cur_tid, tid, False)
 
-def window_action(hwnd: int, action: str, x=None, y=None, width=None, height=None):
+    deadline = started + max(0, int(timeout_ms)) / 1000.0
+    while USER32.GetForegroundWindow() != hwnd and time.perf_counter() < deadline:
+        time.sleep(0.015)
+
+    actual = int(USER32.GetForegroundWindow() or 0)
+    verified = actual == int(hwnd)
+    child_focus = 0
+    if verified:
+        tgt_tid = USER32.GetWindowThreadProcessId(hwnd, None)
+        focus_deadline = max(deadline, time.perf_counter() + 0.14)
+        while tgt_tid and time.perf_counter() < focus_deadline:
+            gui = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+            if USER32.GetGUIThreadInfo(tgt_tid, ctypes.byref(gui)) and gui.hwndFocus:
+                child_focus = int(gui.hwndFocus)
+                break
+            time.sleep(0.01)
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    if verify and not verified:
+        blocker_title = window_title(actual)[:80] if actual else "none"
+        raise RuntimeError(
+            f"Windows did not yield foreground focus to target hwnd={hwnd} "
+            f"(actual foreground hwnd={actual}, title={blocker_title!r})."
+        )
+    return {
+        "hwnd": int(hwnd),
+        "verified": verified,
+        "child_focus_hwnd": child_focus,
+        "elapsed_ms": elapsed_ms,
+        "used_attach_thread": used_attach,
+        "actual_foreground_hwnd": actual,
+    }
+
+
+def window_action(hwnd: int, action: str, x=None, y=None, width=None, height=None) -> dict:
     if not USER32.IsWindow(hwnd):
         raise RuntimeError("Window no longer exists.")
     if action == "focus":
-        focus_window(hwnd)
+        return focus_window(hwnd, verify=True)
     elif action == "maximize":
-        focus_window(hwnd)
+        focus_result = focus_window(hwnd, verify=True)
         USER32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+        return focus_result
     elif action == "minimize":
         USER32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        return {"hwnd": int(hwnd), "verified": True}
     elif action == "restore":
         USER32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        focus_window(hwnd)
+        return focus_window(hwnd, verify=True)
     elif action == "move_resize":
         if any(type(v) is not int for v in (x, y, width, height)):
             raise RuntimeError("move_resize requires integer x, y, width, height.")
@@ -301,7 +386,7 @@ def window_action(hwnd: int, action: str, x=None, y=None, width=None, height=Non
             USER32.ShowWindow(hwnd, 9)
         if not USER32.MoveWindow(hwnd, x, y, width, height, True):
             raise RuntimeError("MoveWindow failed.")
-        focus_window(hwnd)
+        return focus_window(hwnd, verify=True)
     else:
         raise RuntimeError("Unsupported window action. Use focus, maximize, minimize, restore, or move_resize.")
 
@@ -565,7 +650,7 @@ def send_scroll(hwnd, delta_y: int, delta_x: int, check_revoked):
         raise RuntimeError("Scroll input failed.")
 
 
-def send_unicode_text(hwnd, text: str, check_revoked, enter: bool = False):
+def send_unicode_text(hwnd, text: str, check_revoked, enter: bool = False, start_index: int = 0, char_delay_ms: int = 0):
     if not isinstance(text, str) or not 1 <= len(text) <= 2000:
         raise RuntimeError("Text must be 1 to 2000 characters.")
     if any(ord(c) < 32 and c not in "\t\r\n" for c in text):
@@ -573,41 +658,61 @@ def send_unicode_text(hwnd, text: str, check_revoked, enter: bool = False):
     check_revoked()
     check_modifiers_clear()
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    for ch in normalized:
+    delay_s = max(0, min(int(char_delay_ms), 30)) / 1000.0
+    idx = max(0, min(int(start_index), len(normalized)))
+    while idx < len(normalized):
+        ch = normalized[idx]
         check_revoked()
         if USER32.GetForegroundWindow() != hwnd:
-            raise RuntimeError("Foreground window changed during typing.")
+            raise ForegroundChangedError(
+                f"Foreground window changed during typing at char {idx}/{len(normalized)}.",
+                chars_sent=idx,
+                enter_pending=True,
+            )
         if ch == "\n":
             vk = 0x0D
-            events = (NativeInput * 2)()
-            events[0].type = 1
-            events[0].data.ki.wVk = vk
-            events[1].type = 1
-            events[1].data.ki.wVk = vk
-            events[1].data.ki.dwFlags = 0x0002  # KEYEVENTF_KEYUP
+            down, up = NativeInput(), NativeInput()
+            down.type = 1
+            down.data.ki.wVk = vk
+            up.type = 1
+            up.data.ki.wVk = vk
+            up.data.ki.dwFlags = 0x0002  # KEYEVENTF_KEYUP
         elif ch == "\t":
             vk = 0x09
-            events = (NativeInput * 2)()
-            events[0].type = 1
-            events[0].data.ki.wVk = vk
-            events[1].type = 1
-            events[1].data.ki.wVk = vk
-            events[1].data.ki.dwFlags = 0x0002
+            down, up = NativeInput(), NativeInput()
+            down.type = 1
+            down.data.ki.wVk = vk
+            up.type = 1
+            up.data.ki.wVk = vk
+            up.data.ki.dwFlags = 0x0002
         else:
             code = ord(ch)
-            events = (NativeInput * 2)()
-            events[0].type = 1
-            events[0].data.ki.wScan = code
-            events[0].data.ki.dwFlags = 0x0004  # KEYEVENTF_UNICODE
-            events[1].type = 1
-            events[1].data.ki.wScan = code
-            events[1].data.ki.dwFlags = 0x0004 | 0x0002
-        if USER32.SendInput(2, events, ctypes.sizeof(NativeInput)) != 2:
+            down, up = NativeInput(), NativeInput()
+            down.type = 1
+            down.data.ki.wScan = code
+            down.data.ki.dwFlags = 0x0004  # KEYEVENTF_UNICODE
+            up.type = 1
+            up.data.ki.wScan = code
+            up.data.ki.dwFlags = 0x0004 | 0x0002
+        if USER32.SendInput(1, ctypes.byref(down), ctypes.sizeof(NativeInput)) != 1:
             raise RuntimeError("Keyboard input failed.")
+        dwell_s = 0.003 if delay_s else 0.001
+        try:
+            time.sleep(dwell_s)
+        finally:
+            USER32.SendInput(1, ctypes.byref(up), ctypes.sizeof(NativeInput))
+        idx += 1
+        rem_delay = delay_s - dwell_s
+        if rem_delay > 0:
+            time.sleep(rem_delay)
     if enter:
         check_revoked()
         if USER32.GetForegroundWindow() != hwnd:
-            raise RuntimeError("Foreground window changed before Enter.")
+            raise ForegroundChangedError(
+                "Foreground window changed before Enter.",
+                chars_sent=idx,
+                enter_pending=True,
+            )
         events = (NativeInput * 2)()
         events[0].type = 1
         events[0].data.ki.wVk = 0x0D
@@ -618,7 +723,7 @@ def send_unicode_text(hwnd, text: str, check_revoked, enter: bool = False):
             raise RuntimeError("Enter key input failed.")
 
 
-def send_hotkey(keys: list[str], check_revoked):
+def send_hotkey(keys: list[str], check_revoked, hwnd: int | None = None):
     if not isinstance(keys, list) or not 1 <= len(keys) <= 4:
         raise RuntimeError("Provide 1 to 4 key names (e.g. ['ctrl', 's']).")
     vks = []
@@ -636,6 +741,8 @@ def send_hotkey(keys: list[str], check_revoked):
     try:
         for vk in vks:
             check_revoked()
+            if hwnd is not None and USER32.GetForegroundWindow() != hwnd:
+                raise ForegroundChangedError("Foreground window changed during hotkey.")
             ev = NativeInput()
             ev.type = 1
             ev.data.ki.wVk = vk

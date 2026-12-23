@@ -34,13 +34,15 @@ AUTH = SessionAuth(CONFIG)
 WORKSHOP = Workshop(ROOT)
 
 
-def audit(tool: str):
+def audit(tool: str, detail: dict | None = None):
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "tool": tool,
         "version": VERSION,
         "mode": "freefall",
     }
+    if detail is not None:
+        entry["detail"] = detail
     with LOG.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(entry) + "\n")
 
@@ -148,6 +150,8 @@ def engine_status() -> dict:
             "allowlisted_application_launch": True,
             "multi_monitor_capture": True,
             "clipboard_access": True,
+            "focus_theft_detection": True,
+            "bounded_focus_recovery": True,
             "web_search_and_fetch": True,
             "message_drafts": True,
             "local_file_search": True,
