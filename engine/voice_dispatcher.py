@@ -105,7 +105,32 @@ def plan_spoken_workflow(
 
     cmd = normalize_spoken(parsed["command_text"] or transcript)
 
-    # 1. File search workflow ("open files and search for a file named bob", "find bob in downloads")
+    # 1. Safe web search ("search the web for bananas", "search youtube for ...", "google bananas")
+    web_m = (
+        re.search(r"\bsearch\s+(?:the\s+|on\s+)?(web|google|youtube|github)\s+(?:for|about)\s+(.+)$", cmd)
+        or re.search(r"\bsearch\s+(?:for|about)\s+(.+?)\s+on\s+(?:the\s+)?(web|google|youtube|github)\b", cmd)
+        or re.search(r"^(?:google|search\s+google\s+for)\s+(.+)$", cmd)
+    )
+    if web_m:
+        if len(web_m.groups()) == 1:
+            engine, query = "google", web_m.group(1).strip()
+        elif web_m.group(1) in ("web", "google", "youtube", "github"):
+            engine = "google" if web_m.group(1) == "web" else web_m.group(1)
+            query = web_m.group(2).strip()
+        else:
+            query = web_m.group(1).strip()
+            engine = "google" if web_m.group(2) == "web" else web_m.group(2)
+        if query:
+            return {
+                "action": "open_url",
+                "tier": "REVERSIBLE",
+                "url": build_search_url(query, engine=engine),
+                "query": query,
+                "engine": engine,
+                "parsed": parsed,
+            }
+
+    # 2. File search workflow ("open files and search for a file named bob", "find bob in downloads")
     if any(k in cmd for k in ("find file", "find a file", "search file", "search for", "search my files", "named", "open files", "file explorer")):
         query, folder, open_explorer = _extract_file_search(cmd)
         if not query and not open_explorer:
@@ -119,7 +144,7 @@ def plan_spoken_workflow(
             "parsed": parsed,
         }
 
-    # 2. Email / Gmail compose workflow ("open gmail and create a new email and send it to john saying ...")
+    # 3. Email / Gmail compose workflow ("open gmail and create a new email and send it to john saying ...")
     if any(k in cmd for k in ("gmail", "email", "mail")):
         wants_send = bool(re.search(r"\bsend\b", cmd))
         recipient_email, recipient_label = _extract_email(cmd, contacts=contacts)
@@ -155,7 +180,7 @@ def plan_spoken_workflow(
             "parsed": parsed,
         }
 
-    # 3. Allowlisted app launch ("open notepad", "open calculator", "open vscode")
+    # 4. Allowlisted app launch ("open notepad", "open calculator", "open vscode")
     for app_key in sorted(APP_ALLOWLIST):
         if re.search(rf"\b(?:open|launch|start)\s+{re.escape(app_key)}\b", cmd):
             return {
@@ -165,14 +190,12 @@ def plan_spoken_workflow(
                 "parsed": parsed,
             }
 
-    # 4. Safe web search ("search web for ...")
-    web_m = re.search(r"\bsearch\s+(?:web|google|youtube|github)\s+for\s+(.+)$", cmd)
-    if web_m:
-        engine = "youtube" if "youtube" in cmd else ("github" if "github" in cmd else "google")
+    # 5. Start menu shortcut ("open/push/click the start button")
+    if re.search(r"\b(?:open|push|press|click|hit)\s+(?:the\s+)?start\s+(?:button|menu)\b", cmd):
         return {
-            "action": "open_url",
+            "action": "launch_app",
             "tier": "REVERSIBLE",
-            "url": build_search_url(web_m.group(1).strip(), engine=engine),
+            "app": "explorer",
             "parsed": parsed,
         }
 

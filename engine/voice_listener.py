@@ -266,14 +266,14 @@ class PersistentWaveIn:
         rms_threshold: float = 110.0,
         silence_stop_s: float = 0.85,
         max_utterance_s: float = 6.5,
+        idle_timeout_s: float = 0.35,
         require_hold_fn=None,
     ) -> dict | None:
-        """Listen until speech starts and ends (or hotkey releases), returning normalized PCM stats."""
+        """Listen until speech starts and ends, returning normalized PCM stats."""
         if self._hwave is None:
             self.open()
 
         triggered = False
-        hold_started = require_hold_fn is not None
         captured = bytearray()
         started_t = None
         last_voice_t = None
@@ -285,34 +285,25 @@ class PersistentWaveIn:
                 st = compute_pcm_stats(rec, sample_rate=self.sample_rate, rms_threshold=rms_threshold)
                 if not triggered:
                     self._preroll.append(rec)
-                    if hold_started or st["rms"] >= rms_threshold:
+                    if st["rms"] >= rms_threshold:
                         triggered = True
                         started_t = now
                         last_voice_t = now
                         for pre in self._preroll:
                             captured.extend(pre)
-                        if not hold_started:
-                            captured.extend(rec)
-                        elif st["rms"] >= rms_threshold:
-                            last_voice_t = now
+                        captured.extend(rec)
                 else:
                     captured.extend(rec)
                     if st["rms"] >= rms_threshold:
                         last_voice_t = now
 
-            if hold_started and require_hold_fn is not None:
-                if not require_hold_fn() and (now - ptt_start_t) >= 0.40:
-                    if triggered:
-                        break
-                    return None
-                if (now - ptt_start_t) >= max_utterance_s:
-                    break
-            elif triggered and started_t is not None and last_voice_t is not None:
+            if triggered and started_t is not None and last_voice_t is not None:
                 if (now - last_voice_t) >= silence_stop_s or (now - started_t) >= max_utterance_s:
                     break
+                if require_hold_fn is not None and not require_hold_fn() and (now - started_t) >= 0.45:
+                    break
             else:
-                # Idle polling tick — return cleanly every ~0.35s so the outer loop can update session state
-                if (now - ptt_start_t) >= 0.35:
+                if (now - ptt_start_t) >= idle_timeout_s:
                     return None
             time.sleep(0.025)
 
@@ -384,7 +375,9 @@ def process_utterance(
     clock=time.time,
 ) -> dict:
     """Transcribe one captured utterance and route it safely through VoiceDispatcher."""
-    if capture.get("duration_s", 0.0) < 0.25 or capture.get("raw_peak", 0) < 95:
+    if capture.get("duration_s", 0.0) < 0.25 or capture.get("raw_peak", 0) < 300:
+        return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "action_label": ""}
+    if "raw_rms" in capture and float(capture["raw_rms"]) < 75.0:
         return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "action_label": ""}
 
     stt = transcriber.transcribe_pcm(capture["pcm_bytes"], sample_rate=SAMPLE_RATE)
@@ -433,15 +426,16 @@ def process_utterance(
         }
 
     if status == "IGNORED_NO_WAKE":
+        append_listener_log(log_path, "voice_listener:ignored_no_wake", {"text": text[:160], "latency_ms": stt.get("latency_ms", 0.0)})
         return {
             "outcome": "ignored_no_wake",
             "text": text,
             "wake_armed": wake_armed,
-            "action_label": "Say 'Handshake' to wake",
+            "action_label": f'No wake ("{text[:22]}")',
             "latency_ms": stt.get("latency_ms", 0.0),
         }
 
-    label = _summarize_dispatch_outcome(res)
+    label = f'Unmapped: "{text[:28]}"' if status == "BLOCKED_UNMAPPED" else _summarize_dispatch_outcome(res)
     append_listener_log(
         log_path,
         "voice_listener:dispatched",
@@ -526,7 +520,13 @@ def run_listener(
             if mode == "ptt":
                 triggered = _consume_ptt_trigger(config) or ptt_hotkey_down()
                 if not triggered:
-                    wave_in.close()
+                    if not wave_in.is_open:
+                        try:
+                            wave_in.open()
+                        except Exception:
+                            pass
+                    else:
+                        wave_in._drain_ready()
                     write_live_status(
                         config,
                         state="PTT_READY",
@@ -543,16 +543,15 @@ def run_listener(
                     state="PTT_LISTENING",
                     mode="ptt",
                     last_heard=last_heard,
-                    last_action="Listening (PTT)...",
+                    last_action="Speak now (PTT)...",
                     clock=clock,
                 )
                 try:
-                    hold_fn = ptt_hotkey_down if ptt_hotkey_down() else None
                     cap = wave_in.next_utterance(
                         should_continue=should_continue,
                         silence_stop_s=0.90,
                         max_utterance_s=6.5,
-                        require_hold_fn=hold_fn,
+                        idle_timeout_s=4.5,
                     )
                 except Exception as exc:
                     wave_in.close()

@@ -99,6 +99,21 @@ class VoiceDispatcherTests(unittest.TestCase):
             self.assertEqual(ok["status"], "COMPLETED")
             self.assertEqual(launched, ["calculator"])
 
+            # Natural "Search the web for bananas" & "Search YouTube for ..." route safely
+            urls = []
+            vd_web = VoiceDispatcher(root=root, auth=auth, open_url_fn=lambda u: urls.append(u))
+            w1 = vd_web.dispatch_transcript("Handshake, search the web for bananas", require_wake=True)
+            self.assertEqual(w1["status"], "COMPLETED")
+            self.assertEqual(urls[-1], "https://www.google.com/search?q=bananas")
+
+            w2 = vd_web.dispatch_transcript("search google for python", require_wake=False)
+            self.assertEqual(w2["status"], "COMPLETED")
+            self.assertEqual(urls[-1], "https://www.google.com/search?q=python")
+
+            w3 = vd_web.dispatch_transcript("search for bananas on youtube", require_wake=False)
+            self.assertEqual(w3["status"], "COMPLETED")
+            self.assertEqual(urls[-1], "https://www.youtube.com/results?search_query=bananas")
+
             # Wake-word gating rejects background chatter
             chat = vd.dispatch_transcript("open gmail and send email to john", require_wake=True)
             self.assertEqual(chat["status"], "IGNORED_NO_WAKE")
