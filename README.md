@@ -5,7 +5,10 @@
 **HANDSHAKE** connects a conversational AI assistant to Windows through a Model Context Protocol (MCP) engine designed around **human authority, fail-closed state transitions, and instant revocation**.
 
 - **Repository:** [Fubar121/Project-HANDSHAKE](https://github.com/Fubar121/Project-HANDSHAKE)
-- **Live Video Proof (`1080p`, 30 fps):** [demo/hs038-freefall-demo.mp4](demo/hs038-freefall-demo.mp4)
+- **YouTube Series Playlist:** [Project - Handshake (.DEEP Labs)](https://www.youtube.com/playlist?list=PLOgCeNQOASfU)
+  - **Episode 1:** [I Gave ChatGPT Hands on Windows (But Kept the Kill Switch)](https://www.youtube.com/watch?v=EdMRpRSw1X4) (`6:48`)
+  - **Episode 2:** [The Window Stole Focus: Stopping AI Hijacks on Windows](https://www.youtube.com/watch?v=TCSuX-AeKqc) (`3:57`)
+- **Live Repo Capture (`1080p`, 30 fps):** [demo/hs038-freefall-demo.mp4](demo/hs038-freefall-demo.mp4)
 
 ---
 
