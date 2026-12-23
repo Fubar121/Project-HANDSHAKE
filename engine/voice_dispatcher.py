@@ -15,10 +15,12 @@ import re
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from power_tools import build_message_draft_url, build_search_url, search_local_files, validate_open_url
 from session_auth import SessionAuth
+from voice_brain import create_xlsx_workbook, parse_spoken_email_and_name, sanitize_sheet_title
 from voice_control import normalize_spoken, parse_voice_intent
 from win32_native import APP_ALLOWLIST, launch_allowlisted_app
 
@@ -39,14 +41,9 @@ def build_gmail_compose_url(to: str = "", subject: str = "", body: str = "") -> 
 
 def _extract_email(text: str, contacts: dict[str, str] | None = None) -> tuple[str, str]:
     """Resolve explicit spoken/written email or safe named contact alias."""
-    m = re.search(r"([a-z0-9_.+-]+@[a-z0-9-]+\.[a-z0-9-.]+)", text.lower())
-    if m:
-        addr = m.group(1)
-        return addr, addr.split("@", 1)[0]
-    spoken_email = re.search(r"\b([a-z0-9_.]+)\s+at\s+([a-z0-9-]+)\s+dot\s+([a-z]{2,10})\b", text.lower())
-    if spoken_email:
-        addr = f"{spoken_email.group(1)}@{spoken_email.group(2)}.{spoken_email.group(3)}"
-        return addr, spoken_email.group(1)
+    addr, spoken_name = parse_spoken_email_and_name(text)
+    if addr:
+        return addr, spoken_name or addr.split("@", 1)[0]
 
     contacts_map = {k.lower(): v for k, v in (contacts or {}).items()}
     for k, v in contacts_map.items():
@@ -59,6 +56,14 @@ def _extract_email(text: str, contacts: dict[str, str] | None = None) -> tuple[s
     return "", ""
 
 
+_SEARCH_FILLER_PREFIX = re.compile(
+    r"^(?:(?:anything|everything|something|things|files?|documents?|info|information)\s+)?"
+    r"(?:(?:having\s+to\s+do\s+with|related\s+to|pertaining\s+to|mentioning|concerning|about|named|called|for)\s+)+",
+    re.I,
+)
+_SEARCH_STOPWORDS = {"file", "files", "my", "folder", "a", "the", "anything", "something", "everything", "things", "with", "about"}
+
+
 def _extract_file_search(norm: str) -> tuple[str, str, bool]:
     """Extract (query, folder, open_explorer) from spoken file search phrases."""
     open_explorer = any(tok in norm for tok in ("open files", "open explorer", "file explorer", "open folder"))
@@ -68,19 +73,22 @@ def _extract_file_search(norm: str) -> tuple[str, str, bool]:
             folder = alias
             break
 
-    # Remove leading filler verbs carefully to isolate filename query
+    # Peel trailing phrase after explicit triggers and strip conversational filler words
     patterns = [
-        r"(?:named|called)\s+([a-z0-9_.-]{1,60})",
-        r"(?:search|find|look)(?:\s+my)?(?:\s+files?)?(?:\s+(?:in|inside|on|under)\s+(?:my\s+)?(?:desktop|documents|downloads|development|workspace))?(?:\s+files?)?\s+for(?:\s+a\s+file)?(?:\s+named|\s+called)?\s+([a-z0-9_.-]{1,60})",
-        r"(?:search|find)\s+files?\s+([a-z0-9_.-]{1,60})",
+        r"(?:having\s+to\s+do\s+with|related\s+to|named|called)\s+([a-z0-9_.\s-]{1,60})$",
+        r"(?:search|find|look)(?:\s+my)?(?:\s+files?)?(?:\s+(?:in|inside|on|under)\s+(?:my\s+)?(?:desktop|documents|downloads|development|workspace))?(?:\s+files?)?\s+for\s+(.+)$",
+        r"(?:search|find)\s+files?\s+(.+)$",
     ]
     query = ""
     for pat in patterns:
         m = re.search(pat, norm)
         if m:
-            candidate = m.group(1).strip()
-            if candidate not in ("file", "files", "my", "folder", "a", "the"):
-                query = candidate
+            tail = _SEARCH_FILLER_PREFIX.sub("", m.group(1).strip()).strip()
+            for tok in tail.split():
+                if tok not in _SEARCH_STOPWORDS:
+                    query = tok
+                    break
+            if query:
                 break
     return query, folder, open_explorer
 
@@ -159,7 +167,7 @@ def plan_spoken_workflow(
         elif body:
             subj = "Quick note from HANDSHAKE"
 
-        use_gmail_web = "gmail" in cmd
+        use_gmail_web = ("gmail" in cmd) or ("outlook" not in cmd and "mail app" not in cmd)
         compose_url = (
             build_gmail_compose_url(to=recipient_email, subject=subj, body=body)
             if use_gmail_web or not recipient_email
@@ -190,7 +198,20 @@ def plan_spoken_workflow(
                 "parsed": parsed,
             }
 
-    # 5. Start menu shortcut ("open/push/click the start button")
+    # 5. Spreadsheet creation ("create a spreadsheet", "make a blank excel sheet", "create a google sheet")
+    if re.search(r"\b(?:create|make|new|open|start)\s+(?:a\s+|an\s+|me\s+a\s+)?(?:blank\s+)?(?:spread\s*sheet|spreadsheet|excel\s*sheet|workbook|google\s*sheet)\b", cmd):
+        target = "google_sheets" if "google sheet" in cmd else "excel"
+        return {
+            "action": "create_spreadsheet",
+            "tier": "REVERSIBLE",
+            "title": "Spreadsheet",
+            "headers": [],
+            "rows": [],
+            "target": target,
+            "parsed": parsed,
+        }
+
+    # 6. Start menu shortcut ("open/push/click the start button")
     if re.search(r"\b(?:open|push|press|click|hit)\s+(?:the\s+)?start\s+(?:button|menu)\b", cmd):
         return {
             "action": "launch_app",
@@ -207,6 +228,45 @@ def plan_spoken_workflow(
     }
 
 
+def summarize_outcome(res: dict) -> str:
+    """Turn a VoiceDispatcher result dict into a compact status label."""
+    status = res.get("status", "")
+    plan = res.get("plan") or {}
+    action = plan.get("action", "")
+    if status == "COMPLETED":
+        if action == "launch_app":
+            return f"Opened {plan.get('app', 'app')}"
+        if action == "open_url":
+            return "Opened search in browser"
+        if action == "create_spreadsheet":
+            if res.get("path"):
+                return f"Opened {Path(res['path']).name} in Excel"
+            return "Opened blank Google Sheet"
+        if action == "file_search_workflow":
+            sr = res.get("search_result") or {}
+            cnt = int(sr.get("count", 0))
+            if cnt > 0:
+                first = Path(sr["matches"][0]["path"]).name
+                return f"Found {cnt} match(es): {first}"
+            if plan.get("open_explorer"):
+                return "Opened File Explorer"
+            return f"0 files matching '{plan.get('query', '')}'"
+    if status in ("DRAFT_OPENED", "DRAFT_OPENED_CONFIRM_REQUIRED"):
+        return "Gmail compose draft opened (Send locked)"
+    if status == "OK":
+        s = res.get("sessions") or {}
+        h = "ON" if s.get("hands_enabled") else "OFF"
+        v = "ON" if s.get("vision_enabled") else "OFF"
+        return f"Status: HANDS {h}, VISION {v}"
+    if status == "HANDS_DISABLED":
+        return "HANDS stopped by voice"
+    if status == "EMERGENCY_STOPPED":
+        return "RESERVE CHUTE TRIGGERED"
+    if status == "BLOCKED_UNMAPPED":
+        return "Not an allowlisted voice workflow"
+    return status or "Done"
+
+
 @dataclass
 class VoiceDispatcher:
     """Executes planned spoken workflows safely within SessionAuth + Skydive confirmation rails."""
@@ -216,6 +276,7 @@ class VoiceDispatcher:
     audit_fn: object = None
     open_url_fn: object = None
     launch_app_fn: object = None
+    launch_file_fn: object = None
     emergency_fn: object = None
     contacts: dict[str, str] = field(default_factory=dict)
     pending_confirmations: dict[str, dict] = field(default_factory=dict)
@@ -225,6 +286,8 @@ class VoiceDispatcher:
             self.open_url_fn = lambda url: os.startfile(validate_open_url(url))
         if self.launch_app_fn is None:
             self.launch_app_fn = launch_allowlisted_app
+        if self.launch_file_fn is None:
+            self.launch_file_fn = lambda path: os.startfile(str(path))
 
     def _audit(self, event: str, detail: dict | None = None):
         if self.audit_fn:
@@ -235,6 +298,9 @@ class VoiceDispatcher:
 
     def dispatch_transcript(self, transcript: str, *, require_wake: bool = False) -> dict:
         plan = plan_spoken_workflow(transcript, require_wake=require_wake, contacts=self.contacts)
+        return self.execute_plan(plan, transcript=transcript)
+
+    def execute_plan(self, plan: dict, transcript: str = "") -> dict:
         action = plan["action"]
 
         if action == "reserve_chute":
@@ -302,6 +368,31 @@ class VoiceDispatcher:
             self.open_url_fn(plan["url"])
             self._audit("voice_dispatch:open_url", {"url": plan["url"]})
             return {"status": "COMPLETED", "plan": plan, "url": plan["url"]}
+
+        if action == "create_spreadsheet":
+            self.auth.require_hands()
+            target = plan.get("target", "excel")
+            if target == "google_sheets":
+                url = "https://sheets.new"
+                self.open_url_fn(url)
+                self._audit("voice_dispatch:create_spreadsheet", {"target": "google_sheets"})
+                return {"status": "COMPLETED", "plan": plan, "url": url}
+            ws = (Path(self.root) / "workspace").resolve()
+            ws.mkdir(parents=True, exist_ok=True)
+            stem = sanitize_sheet_title(plan.get("title", "Spreadsheet"))
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            dest = (ws / f"{stem}_{stamp}.xlsx").resolve()
+            if dest.parent != ws:
+                raise RuntimeError("Invalid spreadsheet path.")
+            create_xlsx_workbook(
+                dest,
+                sheet_name=stem,
+                headers=plan.get("headers") or [],
+                rows=plan.get("rows") or [],
+            )
+            self.launch_file_fn(dest)
+            self._audit("voice_dispatch:create_spreadsheet", {"target": "excel", "file": dest.name})
+            return {"status": "COMPLETED", "plan": plan, "path": str(dest)}
 
         if action == "email_compose_workflow":
             self.auth.require_hands()

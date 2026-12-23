@@ -20,7 +20,9 @@ import ctypes
 import json
 import os
 import sys
+import tempfile
 import time
+import wave
 from collections import deque
 from ctypes import wintypes as W
 from datetime import datetime, timezone
@@ -51,7 +53,8 @@ from voice_control import (  # noqa: E402
     transcribe_wav_local,
     write_wav_pcm16,
 )
-from voice_dispatcher import VoiceDispatcher  # noqa: E402
+from voice_brain import VoiceSessionBrain  # noqa: E402
+from voice_dispatcher import VoiceDispatcher, summarize_outcome  # noqa: E402
 
 KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
 KERNEL32.CreateMutexW.argtypes = [ctypes.c_void_p, W.BOOL, W.LPCWSTR]
@@ -59,10 +62,27 @@ KERNEL32.CreateMutexW.restype = W.HANDLE
 KERNEL32.CloseHandle.argtypes = [W.HANDLE]
 KERNEL32.CloseHandle.restype = W.BOOL
 
+DEFAULT_KOKORO_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "DEEP-Labs" / "models" / "kokoro"
 LIVE_STATE_FILENAME = "voice.live.json"
 PTT_TRIGGER_FILENAME = "voice.ptt.trigger"
 LISTENER_MUTEX = r"Local\DEEP.Labs.HANDSHAKE.HS038.VoiceListener"
+FOLLOWUP_WINDOW_SECONDS = 14.0
+SND_FILENAME, SND_NODEFAULT = 0x00020000, 0x0002
 VK_CONTROL, VK_MENU, VK_SPACE = 0x11, 0x12, 0x20
+
+
+def read_startup_key_from_stdin() -> str:
+    """Read optional OpenAI key once from anonymous parent stdin pipe (never stored on disk)."""
+    try:
+        if sys.stdin is not None and not sys.stdin.isatty():
+            raw = sys.stdin.read(8192)
+            if raw and raw.strip():
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return str(data.get("openai_api_key", "")).strip()
+    except Exception:
+        pass
+    return os.environ.get("OPENAI_API_KEY", "").strip()
 
 
 def ptt_hotkey_down() -> bool:
@@ -130,6 +150,72 @@ def append_listener_log(log_path: Path, event: str, detail: dict | None = None):
     }
     with log_path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(entry, ensure_ascii=True) + "\n")
+
+
+def _write_mono_wav_float32(wav_path: Path, samples, sample_rate: int):
+    import numpy as np  # type: ignore
+
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm.tobytes())
+
+
+class LocalKokoroSpeaker:
+    """Optional offline Kokoro voice reply; safely releases waveIn before playing audio."""
+
+    def __init__(self, config: Path, model_dir: Path = DEFAULT_KOKORO_DIR, voice: str = "af_heart", speed: float = 1.1):
+        self.config = Path(config)
+        self.model_dir = Path(model_dir)
+        self.voice = voice
+        self.speed = speed
+        self._kokoro = None
+        self._unavailable = False
+
+    def is_enabled(self) -> bool:
+        return not (self.config / "voice.tts.disabled").exists() and not self._unavailable
+
+    def ensure_loaded(self) -> bool:
+        if not self.is_enabled():
+            return False
+        if self._kokoro is not None:
+            return True
+        onnx_p = self.model_dir / "kokoro-v1.0.fp16.onnx"
+        voices_p = self.model_dir / "voices-v1.0.bin"
+        if not onnx_p.is_file() or not voices_p.is_file():
+            self._unavailable = True
+            return False
+        os.environ["ORT_LOGGING_LEVEL"] = "3"
+        try:
+            from kokoro_onnx import Kokoro  # type: ignore
+
+            self._kokoro = Kokoro(str(onnx_p), str(voices_p))
+            return True
+        except Exception:
+            self._unavailable = True
+            return False
+
+    def speak(self, text: str, *, wave_in: PersistentWaveIn | None = None) -> bool:
+        spoken = " ".join((text or "").split())[:280]
+        if not spoken or not self.ensure_loaded():
+            return False
+        try:
+            samples, sr = self._kokoro.create(spoken, voice=self.voice, speed=self.speed, lang="en-us")
+        except Exception:
+            return False
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            wav_p = Path(tf.name)
+        try:
+            _write_mono_wav_float32(wav_p, samples, sr)
+            if wave_in is not None:
+                wave_in.close()
+            WINMM.PlaySoundW(str(wav_p), None, SND_FILENAME | SND_NODEFAULT)
+            time.sleep(0.25)
+            return True
+        finally:
+            wav_p.unlink(missing_ok=True)
 
 
 class LocalWhisperSession:
@@ -344,38 +430,7 @@ class PersistentWaveIn:
         }
 
 
-def _summarize_dispatch_outcome(res: dict) -> str:
-    status = res.get("status", "")
-    plan = res.get("plan") or {}
-    action = plan.get("action", "")
-    if status == "COMPLETED":
-        if action == "launch_app":
-            return f"Opened {plan.get('app', 'app')}"
-        if action == "open_url":
-            return "Opened search in browser"
-        if action == "file_search_workflow":
-            sr = res.get("search_result") or {}
-            cnt = int(sr.get("count", 0))
-            if cnt > 0:
-                first = Path(sr["matches"][0]["path"]).name
-                return f"Found {cnt} match(es): {first}"
-            if plan.get("open_explorer"):
-                return "Opened File Explorer"
-            return f"0 files matching '{plan.get('query', '')}'"
-    if status in ("DRAFT_OPENED", "DRAFT_OPENED_CONFIRM_REQUIRED"):
-        return "Gmail compose draft opened (Send locked)"
-    if status == "OK":
-        s = res.get("sessions") or {}
-        h = "ON" if s.get("hands_enabled") else "OFF"
-        v = "ON" if s.get("vision_enabled") else "OFF"
-        return f"Status: HANDS {h}, VISION {v}"
-    if status == "HANDS_DISABLED":
-        return "HANDS stopped by voice"
-    if status == "EMERGENCY_STOPPED":
-        return "RESERVE CHUTE TRIGGERED"
-    if status == "BLOCKED_UNMAPPED":
-        return "Not an allowlisted voice workflow"
-    return status or "Done"
+_summarize_dispatch_outcome = summarize_outcome
 
 
 def _consume_ptt_trigger(config: Path) -> bool:
@@ -394,97 +449,53 @@ def process_utterance(
     transcriber: LocalWhisperSession,
     dispatcher: VoiceDispatcher,
     log_path: Path,
+    brain: VoiceSessionBrain | None = None,
     clock=time.time,
 ) -> dict:
-    """Transcribe one captured utterance and route it safely through VoiceDispatcher."""
+    """Transcribe one captured utterance and route it safely through VoiceSessionBrain."""
     min_peak = 220 if mode == "ptt" else 300
     min_rms = 65.0 if mode == "ptt" else 75.0
     if capture.get("duration_s", 0.0) < 0.25 or capture.get("raw_peak", 0) < min_peak:
-        return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "action_label": ""}
+        return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "needs_followup": False, "action_label": "", "spoken_reply": ""}
     if "raw_rms" in capture and float(capture["raw_rms"]) < min_rms:
-        return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "action_label": ""}
+        return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "needs_followup": False, "action_label": "", "spoken_reply": ""}
 
     stt = transcriber.transcribe_pcm(capture["pcm_bytes"], sample_rate=SAMPLE_RATE)
     text = (stt.get("text") or "").strip()
     if not text:
-        return {"outcome": "ignored_empty", "text": "", "wake_armed": wake_armed, "action_label": ""}
+        return {"outcome": "ignored_empty", "text": "", "wake_armed": wake_armed, "needs_followup": False, "action_label": "", "spoken_reply": ""}
 
+    active_brain = brain or VoiceSessionBrain(root=dispatcher.root, dispatcher=dispatcher)
     require_wake = (mode == "wake") and not wake_armed
-    try:
-        res = dispatcher.dispatch_transcript(text, require_wake=require_wake)
-    except Exception as exc:
-        msg = str(exc) or type(exc).__name__
-        append_listener_log(
-            log_path,
-            "voice_listener:session_blocked",
-            {"text": text[:160], "error": msg[:200], "backend": stt.get("backend")},
-        )
-        short_err = "Start VISION or HANDS first" if ("vision" in msg.lower() or "hands" in msg.lower()) else msg[:70]
-        return {
-            "outcome": "blocked",
-            "text": text,
-            "wake_armed": False,
-            "action_label": short_err,
-            "latency_ms": stt.get("latency_ms", 0.0),
-        }
+    out = active_brain.handle_turn(text, require_wake=require_wake)
+    out["latency_ms"] = stt.get("latency_ms", 0.0)
 
-    status = res.get("status", "")
-    if status == "EMERGENCY_STOPPED":
-        append_listener_log(log_path, "voice_listener:reserve_chute", {"text": text[:160]})
-        return {
-            "outcome": "emergency",
-            "text": text,
-            "wake_armed": False,
-            "action_label": "RESERVE CHUTE TRIGGERED",
-            "latency_ms": stt.get("latency_ms", 0.0),
-        }
-
-    if status == "WAKE_ONLY":
-        append_listener_log(log_path, "voice_listener:wake_triggered", {"text": text[:160]})
-        return {
-            "outcome": "wake_armed",
-            "text": text,
-            "wake_armed": True,
-            "action_label": "Listening for command (8s)...",
-            "latency_ms": stt.get("latency_ms", 0.0),
-        }
-
-    if status == "IGNORED_NO_WAKE":
-        append_listener_log(log_path, "voice_listener:ignored_no_wake", {"text": text[:160], "latency_ms": stt.get("latency_ms", 0.0)})
-        return {
-            "outcome": "ignored_no_wake",
-            "text": text,
-            "wake_armed": wake_armed,
-            "action_label": f'No wake ("{text[:22]}")',
-            "latency_ms": stt.get("latency_ms", 0.0),
-        }
-
-    label = f'Unmapped: "{text[:28]}"' if status == "BLOCKED_UNMAPPED" else _summarize_dispatch_outcome(res)
-    append_listener_log(
-        log_path,
-        "voice_listener:dispatched",
-        {
-            "text": text[:160],
-            "status": status,
-            "action": (res.get("plan") or {}).get("action"),
-            "label": label,
-            "latency_ms": stt.get("latency_ms", 0.0),
-        },
-    )
-    return {
-        "outcome": "dispatched",
-        "text": text,
-        "wake_armed": False,
-        "action_label": label,
-        "result": res,
-        "latency_ms": stt.get("latency_ms", 0.0),
+    ev_map = {
+        "emergency": "voice_listener:reserve_chute",
+        "wake_armed": "voice_listener:wake_triggered",
+        "ignored_no_wake": "voice_listener:ignored_no_wake",
+        "blocked": "voice_listener:session_blocked",
+        "ask_user": "voice_listener:clarification_prompt",
     }
+    ev_name = ev_map.get(out["outcome"], "voice_listener:dispatched")
+    detail = {
+        "text": text[:160],
+        "outcome": out["outcome"],
+        "label": out.get("action_label", "")[:120],
+        "planner": out.get("planner", "local"),
+        "latency_ms": out["latency_ms"],
+    }
+    if out.get("api_error"):
+        detail["api_error"] = out["api_error"]
+    append_listener_log(log_path, ev_name, detail)
+    return out
 
 
 def run_listener(
     root: Path = ROOT,
     *,
     max_seconds: float | None = None,
+    openai_api_key: str = "",
     clock=time.time,
     sleep_fn=time.sleep,
 ):
@@ -499,15 +510,18 @@ def run_listener(
     session_auth = SessionAuth(config, clock=clock)
     controls = Controls(config, cc_log, workshop_mutex, clock=clock)
     transcriber = LocalWhisperSession(DEFAULT_WHISPER_DIR)
+    speaker = LocalKokoroSpeaker(config=config)
     dispatcher = VoiceDispatcher(
         root=root,
         auth=session_auth,
         audit_fn=lambda ev, detail: append_listener_log(log_path, ev, detail),
         emergency_fn=controls.emergency,
     )
+    brain = VoiceSessionBrain(root=root, dispatcher=dispatcher, openai_api_key=openai_api_key)
 
     started_at = clock()
     wake_window_until = 0.0
+    clarify_until = 0.0
     last_heard = ""
     last_action = f"Loading {transcriber.backend_name()}..."
     wave_in = PersistentWaveIn()
@@ -519,8 +533,14 @@ def run_listener(
 
     write_live_status(config, state="STARTING", mode=grant0["mode"], last_action=last_action, clock=clock)
     transcriber.ensure_loaded()
-    last_action = "Ready — say 'Handshake'" if grant0["mode"] == "wake" else "Ready — hold/tap Ctrl+Alt+Space"
-    append_listener_log(log_path, "voice_listener:started", {"mode": grant0["mode"], "backend": transcriber.backend_name()})
+    speaker.ensure_loaded()
+    ai_tag = "AI ON" if openai_api_key.strip() else "Local AI"
+    last_action = f"Ready ({ai_tag}) — say 'Handshake'" if grant0["mode"] == "wake" else f"Ready ({ai_tag}) — Ctrl+Alt+Space"
+    append_listener_log(
+        log_path,
+        "voice_listener:started",
+        {"mode": grant0["mode"], "backend": transcriber.backend_name(), "ai_brain": bool(openai_api_key.strip()), "kokoro": speaker.is_enabled()},
+    )
 
     try:
         while True:
@@ -532,8 +552,9 @@ def run_listener(
 
             mode = grant["mode"]
             now = clock()
-            wake_rem = max(0.0, wake_window_until - now) if mode == "wake" else 0.0
-            wake_armed = wake_rem > 0.0
+            clarifying = now < clarify_until and bool(brain.pending)
+            wake_rem = max(0.0, (clarify_until if clarifying else wake_window_until) - now)
+            wake_armed = (mode == "wake" and now < wake_window_until) or clarifying
 
             def should_continue() -> bool:
                 if max_seconds is not None and (clock() - started_at) >= max_seconds:
@@ -541,7 +562,7 @@ def run_listener(
                 cur = voice_auth.active_grant()
                 return cur is not None and cur["mode"] == mode
 
-            if mode == "ptt":
+            if mode == "ptt" and not clarifying:
                 triggered = _consume_ptt_trigger(config) or ptt_hotkey_down()
                 if not triggered:
                     if not wave_in.is_open:
@@ -589,11 +610,11 @@ def run_listener(
                     last_action = "No speech captured"
                     continue
             else:
-                state_name = "WAKE_ARMED" if wake_armed else "LISTENING_WAKE"
+                state_name = "CLARIFYING" if clarifying else ("WAKE_ARMED" if wake_armed else "LISTENING_WAKE")
                 write_live_status(
                     config,
                     state=state_name,
-                    mode="wake",
+                    mode=mode,
                     last_heard=last_heard,
                     last_action=last_action,
                     wake_remaining_s=wake_rem,
@@ -608,12 +629,16 @@ def run_listener(
                 except Exception as exc:
                     wave_in.close()
                     last_action = f"Mic wait: {str(exc)[:60]}"
-                    write_live_status(config, state="NO_MIC", mode="wake", last_heard=last_heard, last_action=last_action, clock=clock)
+                    write_live_status(config, state="NO_MIC", mode=mode, last_heard=last_heard, last_action=last_action, clock=clock)
                     sleep_fn(1.0)
                     continue
 
                 if cap is None:
-                    if wake_armed and clock() >= wake_window_until:
+                    if clarifying and clock() >= clarify_until:
+                        clarify_until = 0.0
+                        brain.pending = None
+                        last_action = "Follow-up timed out"
+                    elif mode == "wake" and wake_window_until > 0 and clock() >= wake_window_until:
                         wake_window_until = 0.0
                         last_action = "Wake window timed out"
                     continue
@@ -623,7 +648,7 @@ def run_listener(
                 state="TRANSCRIBING",
                 mode=mode,
                 last_heard=last_heard,
-                last_action="Transcribing locally...",
+                last_action="Thinking...",
                 clock=clock,
             )
             outcome = process_utterance(
@@ -633,6 +658,7 @@ def run_listener(
                 transcriber=transcriber,
                 dispatcher=dispatcher,
                 log_path=log_path,
+                brain=brain,
                 clock=clock,
             )
             if outcome["text"]:
@@ -641,10 +667,30 @@ def run_listener(
                 last_action = outcome["action_label"]
             if outcome["outcome"] == "emergency":
                 break
-            wake_window_until = (clock() + WAKE_WINDOW_SECONDS) if outcome["wake_armed"] else 0.0
+            if outcome.get("spoken_reply") and outcome["outcome"] in ("ask_user", "dispatched", "reply_only", "blocked"):
+                write_live_status(
+                    config,
+                    state="CLARIFYING" if outcome.get("needs_followup") else "SPEAKING",
+                    mode=mode,
+                    last_heard=last_heard,
+                    last_action=last_action,
+                    wake_remaining_s=FOLLOWUP_WINDOW_SECONDS if outcome.get("needs_followup") else 0.0,
+                    clock=clock,
+                )
+                speaker.speak(outcome["spoken_reply"], wave_in=wave_in)
+            if outcome["outcome"] == "ask_user":
+                clarify_until = clock() + FOLLOWUP_WINDOW_SECONDS
+                wake_window_until = 0.0
+            elif outcome.get("wake_armed"):
+                wake_window_until = clock() + WAKE_WINDOW_SECONDS
+                clarify_until = 0.0
+            else:
+                wake_window_until = 0.0
+                clarify_until = 0.0
     except Exception as exc:
         append_listener_log(log_path, "voice_listener:error", {"error": f"{type(exc).__name__}: {str(exc)[:200]}"})
     finally:
+        openai_api_key = ""
         wave_in.close()
         clear_live_status(config)
         append_listener_log(log_path, "voice_listener:stopped")
@@ -664,7 +710,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        return run_listener(root=args.root, max_seconds=args.max_seconds)
+        key = read_startup_key_from_stdin()
+        return run_listener(root=args.root, max_seconds=args.max_seconds, openai_api_key=key)
     finally:
         if hmutex:
             KERNEL32.CloseHandle(hmutex)

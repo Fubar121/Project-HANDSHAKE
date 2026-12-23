@@ -191,12 +191,18 @@ class Controls:
         elif v["voice_active"]:
             live = self._read_voice_live()
             if live:
-                if live.get("state") == "WAKE_ARMED":
+                state = live.get("state")
+                if state == "CLARIFYING":
+                    rem_w = int(round(float(live.get("wake_remaining_s", 0.0))))
+                    q = str(live.get("last_action") or "Speak answer")
+                    voice = f"ASK ({rem_w}s) | {q[:52]}"
+                elif state == "WAKE_ARMED":
                     rem_w = int(round(float(live.get("wake_remaining_s", 0.0))))
                     hint = f"WAKE HEARD! Speak command ({rem_w}s)"
+                    voice = f"{v['voice_mode'].upper()} LIVE | {self._fmt(v['voice_seconds_remaining'])} | {hint[:42]}"
                 else:
-                    hint = str(live.get("last_action") or live.get("state") or "Listening")
-                voice = f"{v['voice_mode'].upper()} LIVE | {self._fmt(v['voice_seconds_remaining'])} | {hint[:42]}"
+                    hint = str(live.get("last_action") or state or "Listening")
+                    voice = f"{v['voice_mode'].upper()} LIVE | {self._fmt(v['voice_seconds_remaining'])} | {hint[:42]}"
             else:
                 voice = f"{v['voice_mode'].upper()} ACTIVE | {self._fmt(v['voice_seconds_remaining'])} left | {mic_note}"
         else:

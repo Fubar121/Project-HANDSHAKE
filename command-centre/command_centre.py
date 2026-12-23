@@ -72,6 +72,10 @@ defproc = sig(u, "DefWindowProcW", [W.HWND, W.UINT, W.WPARAM, W.LPARAM], LRESULT
 reg = sig(u, "RegisterClassW", [ctypes.POINTER(WNDCLASS)], W.ATOM)
 message = sig(u, "MessageBoxW", [W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT], ctypes.c_int)
 settext = sig(u, "SetWindowTextW", [W.HWND, W.LPCWSTR], W.BOOL)
+gettextlen = sig(u, "GetWindowTextLengthW", [W.HWND], ctypes.c_int)
+gettext = sig(u, "GetWindowTextW", [W.HWND, W.LPWSTR, ctypes.c_int], ctypes.c_int)
+setfocus = sig(u, "SetFocus", [W.HWND], W.HWND)
+setfg = sig(u, "SetForegroundWindow", [W.HWND], W.BOOL)
 send = sig(u, "SendMessageW", [W.HWND, W.UINT, W.WPARAM, W.LPARAM], LRESULT)
 enable = sig(u, "EnableWindow", [W.HWND, W.BOOL], W.BOOL)
 show = sig(u, "ShowWindow", [W.HWND, ctypes.c_int], W.BOOL)
@@ -98,11 +102,11 @@ ID_FREEFALL_30 = 5
 ID_HANDS_15, ID_HANDS_30, ID_HANDS_60, ID_HANDS_STOP = 11, 12, 13, 14
 ID_VISION_15, ID_VISION_30, ID_VISION_60, ID_VISION_STOP = 21, 22, 23, 24
 ID_WORKSHOP_STOP = 31
-ID_VOICE_PTT, ID_VOICE_WAKE, ID_VOICE_STOP = 41, 42, 43
+ID_VOICE_PTT, ID_VOICE_WAKE, ID_VOICE_STOP, ID_VOICE_KEY = 41, 42, 43, 44
 ID_EMERGENCY = 99
 ACTION_IDS = {ID_FREEFALL_30, ID_HANDS_15, ID_HANDS_30, ID_HANDS_60, ID_HANDS_STOP,
               ID_VISION_15, ID_VISION_30, ID_VISION_60, ID_VISION_STOP, ID_WORKSHOP_STOP,
-              ID_VOICE_PTT, ID_VOICE_WAKE, ID_VOICE_STOP, ID_EMERGENCY}
+              ID_VOICE_PTT, ID_VOICE_WAKE, ID_VOICE_STOP, ID_VOICE_KEY, ID_EMERGENCY}
 
 HK_KILL_PAUSE, HK_KILL_K, HK_VOICE_PTT = 1, 2, 3
 WM_HOTKEY = 0x0312
@@ -110,6 +114,79 @@ MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x4000
 VK_PAUSE, VK_K, VK_SPACE = 0x13, 0x4B, 0x20
 _hotkeys_registered = False
 _voice_proc = None
+_ai_api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+_key_cls_registered = False
+
+
+def _prompt_ai_key(parent_hwnd) -> str | None:
+    """Modal Win32 masked key input (held strictly in volatile RAM, never saved to disk)."""
+    global _key_cls_registered
+    state = {"done": False, "result": None, "edit": None}
+
+    @WNDPROC
+    def dlg_proc(dhwnd, dmsg, dwparam, dlparam):
+        if dmsg == 0x111 and (dwparam >> 16) == 0:
+            cid = dwparam & 0xFFFF
+            if cid == 1:
+                n = gettextlen(state["edit"])
+                buf = ctypes.create_unicode_buffer(n + 2)
+                gettext(state["edit"], buf, n + 1)
+                state["result"] = buf.value.strip()
+                state["done"] = True
+                destroy(dhwnd)
+                return 0
+            if cid == 2:
+                state["result"] = ""
+                state["done"] = True
+                destroy(dhwnd)
+                return 0
+            if cid == 3:
+                state["result"] = None
+                state["done"] = True
+                destroy(dhwnd)
+                return 0
+        if dmsg == 0x138:
+            textcolor(dwparam, 0xF8F5F0)
+            bkcolor(dwparam, 0x19120B)
+            return brush
+        if dmsg in (0x10, 2):
+            state["done"] = True
+            if dmsg == 0x10:
+                destroy(dhwnd)
+            return 0
+        return defproc(dhwnd, dmsg, dwparam, dlparam)
+
+    if not _key_cls_registered:
+        cls = WNDCLASS(0, dlg_proc, 0, 0, instance, None, cursor, brush, None, "DeepHandshakeKeyPrompt")
+        if reg(ctypes.byref(cls)):
+            _key_cls_registered = True
+
+    dhwnd = create(0, "DeepHandshakeKeyPrompt", "OpenAI Key for Voice Brain (RAM only)", 0x10C80000, 180, 220, 480, 185, parent_hwnd, None, instance, None)
+    if not dhwnd:
+        return None
+    lbl = create(0, "STATIC", "Paste OpenAI API key (sk-...). Never written to disk:", 0x50000000, 16, 14, 435, 22, dhwnd, None, instance, None)
+    send(lbl, 0x30, stock, 1)
+    # WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD = 0x508100A0
+    edit_h = create(0, "EDIT", "", 0x508100A0, 16, 42, 432, 26, dhwnd, None, instance, None)
+    send(edit_h, 0x30, stock, 1)
+    state["edit"] = edit_h
+    for cid, text, x in ((1, "Save in RAM", 16), (2, "Clear Key", 168), (3, "Cancel", 320)):
+        b = create(0, "BUTTON", text, 0x50010000, x, 88, 128, 32, dhwnd, cid, instance, None)
+        send(b, 0x30, stock, 1)
+
+    enable(parent_hwnd, False)
+    show(dhwnd, 5)
+    setfocus(edit_h)
+    msg = W.MSG()
+    while not state["done"]:
+        st = getmsg(ctypes.byref(msg), None, 0, 0)
+        if st <= 0:
+            break
+        translate(ctypes.byref(msg))
+        dispatch(ctypes.byref(msg))
+    enable(parent_hwnd, True)
+    setfg(parent_hwnd)
+    return state["result"]
 
 
 def _start_voice_listener():
@@ -128,11 +205,19 @@ def _start_voice_listener():
     _voice_proc = subprocess.Popen(
         [str(py_exe), "-I", "-B", str(listener), "--root", str(root)],
         cwd=str(root),
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=flags,
     )
+    if _voice_proc.stdin is not None:
+        try:
+            payload = json.dumps({"openai_api_key": _ai_api_key}, ensure_ascii=True).encode("utf-8")
+            _voice_proc.stdin.write(payload)
+            _voice_proc.stdin.flush()
+            _voice_proc.stdin.close()
+        except OSError:
+            pass
 
 
 def _stop_voice_listener():
@@ -180,6 +265,8 @@ def refresh():
     if 4 in controls and "voice" in status:
         settext(controls[4], status["voice"])
         enable(controls[ID_VOICE_STOP], not status.get("voice_disabled", True) or status.get("voice_active", False))
+    if ID_VOICE_KEY in controls:
+        settext(controls[ID_VOICE_KEY], "AI Key: READY" if _ai_api_key else "Set AI Key")
 
 
 def confirm(hwnd, text: str) -> bool:
@@ -222,6 +309,15 @@ def action(hwnd, cid: int):
         if confirm(hwnd, "Enable Wake Word ('Handshake', 15m)?\n\nListens continuously offline and triggers on 'Handshake'. Say 'Reserve Chute' or hit Ctrl+Alt+K to stop anytime."):
             ctl.start_voice(mode="wake", minutes=15)
             _start_voice_listener()
+    elif cid == ID_VOICE_KEY:
+        global _ai_api_key
+        entered = _prompt_ai_key(hwnd)
+        if entered is not None:
+            _ai_api_key = entered
+            ctl._record("voice_ai_key_updated", configured=bool(_ai_api_key))
+            if _hotkeys_registered and ctl.status().get("voice_active", False):
+                _stop_voice_listener()
+                _start_voice_listener()
     elif cid == ID_VOICE_STOP:
         ctl.disable_voice()
         _stop_voice_listener()
@@ -264,6 +360,8 @@ def wndproc(hwnd, msg, wparam, lparam):
             bkcolor(wparam, 0x19120B)
             return brush
         if msg == 2:
+            global _ai_api_key
+            _ai_api_key = ""
             killtimer(hwnd, 1)
             _stop_voice_listener()
             if _hotkeys_registered:
@@ -308,7 +406,7 @@ def main(test_controls=None):
 
     child(hwnd, "STATIC", "VOICE", 20, 304, 110, 24)
     child(hwnd, "STATIC", "", 135, 304, 585, 24, 4)
-    for cid, label, x in ((ID_VOICE_PTT, "Arm PTT (15m)", 20), (ID_VOICE_WAKE, "Arm Wake (15m)", 200), (ID_VOICE_STOP, "Stop Voice", 554)):
+    for cid, label, x in ((ID_VOICE_PTT, "Arm PTT (15m)", 20), (ID_VOICE_WAKE, "Arm Wake (15m)", 198), (ID_VOICE_KEY, "Set AI Key", 376), (ID_VOICE_STOP, "Stop Voice", 554)):
         child(hwnd, "BUTTON", label, x, 332, 166, 36, cid)
 
     child(hwnd, "BUTTON", "RESERVE CHUTE  -  EMERGENCY STOP ALL MODES (Ctrl+Alt+K)", 20, 388, 700, 48, ID_EMERGENCY)
