@@ -74,6 +74,10 @@ def ptt_hotkey_down() -> bool:
     )
 
 
+_LAST_LIVE_SIG = None
+_LAST_LIVE_AT = 0.0
+
+
 def write_live_status(
     config: Path,
     *,
@@ -84,6 +88,12 @@ def write_live_status(
     wake_remaining_s: float = 0.0,
     clock=time.time,
 ):
+    global _LAST_LIVE_SIG, _LAST_LIVE_AT
+    now = float(clock())
+    sig = (str(config), state, mode, last_heard, last_action, round(max(0.0, float(wake_remaining_s)), 0))
+    if sig == _LAST_LIVE_SIG and (now - _LAST_LIVE_AT) < 1.2:
+        return
+
     payload = {
         "state": str(state)[:32],
         "mode": str(mode)[:16],
@@ -91,12 +101,19 @@ def write_live_status(
         "last_action": " ".join(str(last_action or "").split())[:90],
         "wake_remaining_s": round(max(0.0, float(wake_remaining_s)), 1),
         "pid": os.getpid(),
-        "updated_at": float(clock()),
+        "updated_at": now,
     }
-    _atomic_write(
-        Path(config) / LIVE_STATE_FILENAME,
-        json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii"),
-    )
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    target = Path(config) / LIVE_STATE_FILENAME
+    for attempt in range(3):
+        try:
+            _atomic_write(target, raw)
+            _LAST_LIVE_SIG = sig
+            _LAST_LIVE_AT = now
+            return
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.015)
 
 
 def clear_live_status(config: Path):
@@ -274,6 +291,7 @@ class PersistentWaveIn:
             self.open()
 
         triggered = False
+        first_packet = False
         captured = bytearray()
         started_t = None
         last_voice_t = None
@@ -282,6 +300,9 @@ class PersistentWaveIn:
         while should_continue():
             now = time.perf_counter()
             for rec in self._drain_ready():
+                if not first_packet:
+                    first_packet = True
+                    ptt_start_t = now
                 st = compute_pcm_stats(rec, sample_rate=self.sample_rate, rms_threshold=rms_threshold)
                 if not triggered:
                     self._preroll.append(rec)
@@ -303,7 +324,8 @@ class PersistentWaveIn:
                 if require_hold_fn is not None and not require_hold_fn() and (now - started_t) >= 0.45:
                     break
             else:
-                if (now - ptt_start_t) >= idle_timeout_s:
+                cap_wait = (idle_timeout_s + 2.5) if not first_packet else idle_timeout_s
+                if (now - ptt_start_t) >= cap_wait:
                     return None
             time.sleep(0.025)
 
@@ -375,9 +397,11 @@ def process_utterance(
     clock=time.time,
 ) -> dict:
     """Transcribe one captured utterance and route it safely through VoiceDispatcher."""
-    if capture.get("duration_s", 0.0) < 0.25 or capture.get("raw_peak", 0) < 300:
+    min_peak = 220 if mode == "ptt" else 300
+    min_rms = 65.0 if mode == "ptt" else 75.0
+    if capture.get("duration_s", 0.0) < 0.25 or capture.get("raw_peak", 0) < min_peak:
         return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "action_label": ""}
-    if "raw_rms" in capture and float(capture["raw_rms"]) < 75.0:
+    if "raw_rms" in capture and float(capture["raw_rms"]) < min_rms:
         return {"outcome": "ignored_noise", "text": "", "wake_armed": wake_armed, "action_label": ""}
 
     stt = transcriber.transcribe_pcm(capture["pcm_bytes"], sample_rate=SAMPLE_RATE)
@@ -549,6 +573,7 @@ def run_listener(
                 try:
                     cap = wave_in.next_utterance(
                         should_continue=should_continue,
+                        rms_threshold=70.0,
                         silence_stop_s=0.90,
                         max_utterance_s=6.5,
                         idle_timeout_s=4.5,
@@ -617,6 +642,8 @@ def run_listener(
             if outcome["outcome"] == "emergency":
                 break
             wake_window_until = (clock() + WAKE_WINDOW_SECONDS) if outcome["wake_armed"] else 0.0
+    except Exception as exc:
+        append_listener_log(log_path, "voice_listener:error", {"error": f"{type(exc).__name__}: {str(exc)[:200]}"})
     finally:
         wave_in.close()
         clear_live_status(config)
