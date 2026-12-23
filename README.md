@@ -23,6 +23,16 @@ Earlier builds (`v0.4.4-alpha` through `HS-037`) gated individual actions behind
 
 ---
 
+## Focus-Lock, Thief Detection & Bounded Recovery
+
+When another window interrupts an active desktop workflow mid-action, **HANDSHAKE** detects the foreground change fail-closed (`engine/focus_guard.py`), records the interrupting process/window telemetry, and safely recovers only when explicitly opted in (`auto_recover=True`):
+
+- **Verified `AttachThreadInput` handoff + WinUI3 child-focus settle (`engine/win32_native.py`):** avoids silent `SetForegroundWindow()` taskbar flashes and waits for `GetGUIThreadInfo().hwndFocus` before typing.
+- **Zero-duplicate per-character resume:** per-character foreground guards inside `send_unicode_text()` track exact character progress (`chars_sent`) and use separated `SendInput` down/dwell/up transitions so recovered typing resumes cleanly without dropped or duplicated characters.
+- **Bounded recovery & anti-tug-of-war:** retries are off by default, capped at `max_recoveries <= 3`, gated by `Reserve Chute` authorization checks, abort immediately on rapid re-steal (`< 250 ms`, assuming human override), and re-run full UIA inspection before semantic clicks.
+
+---
+
 ## What It Can Do (53 MCP Tools)
 
 - **Core & Health (`5`):** `handshake_ping`, `system_info`, `system_health`, `workspace_status`, `engine_status`
@@ -32,8 +42,8 @@ Earlier builds (`v0.4.4-alpha` through `HS-037`) gated individual actions behind
   - `desktop_controls`, `desktop_control_plan` — read-only UI Automation control tree inspection (password fields and field values excluded)
   - `desktop_cursor`, `clipboard_read`, `fetch_webpage` (SSRF-protected public HTTP/HTTPS text reader), `find_files` (alias-scoped search skipping symlinks and sensitive filenames)
 - **Freefall Desktop Control (`21`):**
-  - `hands_status`, `desktop_click` (UIA-verified + pre-click revalidation), `desktop_click_point`, `desktop_drag`, `desktop_scroll`
-  - `desktop_type` (Unicode `SendInput`), `desktop_paste` (clipboard + `Ctrl+V`), `desktop_hotkey` (guaranteed reverse-order key release), `desktop_window` (`focus`/`maximize`/`minimize`/`restore`/`move_resize`), `desktop_click_start`, `launch_app`
+  - `hands_status` (includes session focus-theft & recovery telemetry), `desktop_click` (UIA-verified + pre-click revalidation + optional target focus-lock/recovery), `desktop_click_point`, `desktop_drag`, `desktop_scroll`
+  - `desktop_type` (Unicode `SendInput` with per-character foreground checks & key dwell), `desktop_paste` (clipboard + `Ctrl+V`), `desktop_hotkey` (guaranteed reverse-order key release), `desktop_window` (`focus` with `AttachThreadInput` verification / `maximize`/`minimize`/`restore`/`move_resize`), `desktop_click_start`, `launch_app`
   - `clipboard_write`, `open_url`, `web_search`, `draft_message` (`email`/`sms`/`whatsapp` drafts—never sends silently), `media_control`
   - `notepad_write`, `calculator_info`, `calculator_elements`, `calculator_semantic_plan`, `calculator_semantic_execute`
 - **Workshop Scoped Development (`15`):**
@@ -49,6 +59,7 @@ AI Client (MCP over stdio / authenticated tunnel)
         ▼
 engine/handshake_engine.py  (0.7.0-freefall — 53 tools)
    ├── engine/session_auth.py + authorization.py   (Win32 mutex + timed sessions + epochs)
+   ├── engine/focus_guard.py                       (target binding, thief telemetry, bounded recovery)
    ├── engine/desktop_tools.py + win32_native.py   (multi-monitor vision, UIA & SendInput)
    ├── engine/power_tools.py                       (clipboard, search, fetch, drafts, media)
    └── engine/developer_mode.py                    (scoped edits + Job Object runner)
@@ -66,7 +77,7 @@ command-centre/command_centre.py  (Native Win32 local UI + Reserve Chute)
 py -3.13 -m venv runtime
 .\runtime\Scripts\python.exe -m pip install -r requirements.txt
 
-# 2. Run all 14 offline test suites + 53-tool MCP security regression
+# 2. Run all 15 offline test suites + 53-tool MCP security regression
 .\Verify.cmd
 
 # 3. Run SHA-256 preflight & path checks (requires all stops latched)
@@ -78,6 +89,7 @@ py -3.13 -m venv runtime
 
 ## Release History
 
+- **`Focus-Lock & Bounded Recovery` (HS-038 Ep. 2 upgrade):** Added `focus_guard.py`, `AttachThreadInput` + `GetGUIThreadInfo` focus verification, per-character zero-duplicate resume with `SendInput` key dwell, anti-tug-of-war rapid re-steal abort, and `test_focus_guard.py` (`15` offline suites).
 - **`v0.7.0-freefall` (HS-038):** Modular engine refactor, timed Freefall sessions + Reserve Chute, native Win32 Command Centre, multi-monitor capture, and 53 MCP tools (`demo/hs038-freefall-demo.mp4`).
 - **`v0.5.1-alpha`:** PowerShell/WinForms Command Centre & single-use arming prototype.
 - **`v0.4.4-alpha`:** Initial supervised Calculator & Notepad MCP demonstration.
