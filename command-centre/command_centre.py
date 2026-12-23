@@ -76,6 +76,8 @@ enable = sig(u, "EnableWindow", [W.HWND, W.BOOL], W.BOOL)
 show = sig(u, "ShowWindow", [W.HWND, ctypes.c_int], W.BOOL)
 timer = sig(u, "SetTimer", [W.HWND, ctypes.c_size_t, W.UINT, ctypes.c_void_p], ctypes.c_size_t)
 killtimer = sig(u, "KillTimer", [W.HWND, ctypes.c_size_t], W.BOOL)
+reghotkey = sig(u, "RegisterHotKey", [W.HWND, ctypes.c_int, W.UINT, W.UINT], W.BOOL)
+unreghotkey = sig(u, "UnregisterHotKey", [W.HWND, ctypes.c_int], W.BOOL)
 destroy = sig(u, "DestroyWindow", [W.HWND], W.BOOL)
 postquit = sig(u, "PostQuitMessage", [ctypes.c_int], None)
 getmsg = sig(u, "GetMessageW", [ctypes.POINTER(W.MSG), W.HWND, W.UINT, W.UINT], W.BOOL)
@@ -95,9 +97,17 @@ ID_FREEFALL_30 = 5
 ID_HANDS_15, ID_HANDS_30, ID_HANDS_60, ID_HANDS_STOP = 11, 12, 13, 14
 ID_VISION_15, ID_VISION_30, ID_VISION_60, ID_VISION_STOP = 21, 22, 23, 24
 ID_WORKSHOP_STOP = 31
+ID_VOICE_PTT, ID_VOICE_WAKE, ID_VOICE_STOP = 41, 42, 43
 ID_EMERGENCY = 99
 ACTION_IDS = {ID_FREEFALL_30, ID_HANDS_15, ID_HANDS_30, ID_HANDS_60, ID_HANDS_STOP,
-              ID_VISION_15, ID_VISION_30, ID_VISION_60, ID_VISION_STOP, ID_WORKSHOP_STOP, ID_EMERGENCY}
+              ID_VISION_15, ID_VISION_30, ID_VISION_60, ID_VISION_STOP, ID_WORKSHOP_STOP,
+              ID_VOICE_PTT, ID_VOICE_WAKE, ID_VOICE_STOP, ID_EMERGENCY}
+
+HK_KILL_PAUSE, HK_KILL_K, HK_VOICE_PTT = 1, 2, 3
+WM_HOTKEY = 0x0312
+MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x4000
+VK_PAUSE, VK_K, VK_SPACE = 0x13, 0x4B, 0x20
+_hotkeys_registered = False
 
 
 def child(hwnd, kind, label, x, y, w, h, cid=0):
@@ -121,6 +131,9 @@ def refresh():
     enable(controls[ID_HANDS_STOP], not status["hands_disabled"] or status["hands_active"])
     enable(controls[ID_VISION_STOP], not status["vision_disabled"] or status["vision_active"])
     enable(controls[ID_WORKSHOP_STOP], not status["workshop_stopped"])
+    if 4 in controls and "voice" in status:
+        settext(controls[4], status["voice"])
+        enable(controls[ID_VOICE_STOP], not status.get("voice_disabled", True) or status.get("voice_active", False))
 
 
 def confirm(hwnd, text: str) -> bool:
@@ -155,6 +168,14 @@ def action(hwnd, cid: int):
         ctl.disable_vision()
     elif cid == ID_WORKSHOP_STOP:
         ctl.disable_workshop()
+    elif cid == ID_VOICE_PTT:
+        if confirm(hwnd, "Enable Push-to-Talk voice window (15m)?\n\nHold Ctrl+Alt+Space to speak; Reserve Chute stays active via Ctrl+Alt+K."):
+            ctl.start_voice(mode="ptt", minutes=15)
+    elif cid == ID_VOICE_WAKE:
+        if confirm(hwnd, "Enable Wake Word ('Handshake', 15m)?\n\nOpens a brief listening window only after hearing 'Handshake'. Say 'Reserve Chute' or hit Ctrl+Alt+K to stop anytime."):
+            ctl.start_voice(mode="wake", minutes=15)
+    elif cid == ID_VOICE_STOP:
+        ctl.disable_voice()
     elif cid == ID_EMERGENCY:
         ctl.emergency()
     refresh()
@@ -163,6 +184,17 @@ def action(hwnd, cid: int):
 @WNDPROC
 def wndproc(hwnd, msg, wparam, lparam):
     try:
+        if msg == WM_HOTKEY:
+            hk_id = int(wparam)
+            if hk_id in (HK_KILL_PAUSE, HK_KILL_K):
+                ctl.emergency()
+                ctl._record("hardware_kill_hotkey", hotkey_id=hk_id)
+                refresh()
+                return 0
+            if hk_id == HK_VOICE_PTT:
+                ctl._record("voice_ptt_hotkey", active=ctl.status().get("voice_active", False))
+                refresh()
+                return 0
         if msg == 0x111 and (wparam >> 16) == 0:
             cid = wparam & 0xFFFF
             if cid in ACTION_IDS:
@@ -181,6 +213,9 @@ def wndproc(hwnd, msg, wparam, lparam):
             return brush
         if msg == 2:
             killtimer(hwnd, 1)
+            if _hotkeys_registered:
+                for hk_id in (HK_KILL_PAUSE, HK_KILL_K, HK_VOICE_PTT):
+                    unreghotkey(hwnd, hk_id)
             postquit(0)
             return 0
     except Exception as exc:
@@ -191,12 +226,12 @@ def wndproc(hwnd, msg, wparam, lparam):
 
 
 def main(test_controls=None):
-    global ctl
+    global ctl, _hotkeys_registered
     ctl = installed_controls() if test_controls is None else test_controls
     wc = WNDCLASS(0, wndproc, 0, 0, instance, None, cursor, brush, None, "DeepHandshakeHS038Freefall")
     if not reg(ctypes.byref(wc)):
         raise ctypes.WinError(ctypes.get_last_error())
-    hwnd = create(0, wc.lpszClassName, ".DEEP LABS | HANDSHAKE Freefall Command Centre | HS-038", 0x00CA0000, 100, 100, 760, 445, None, None, instance, None)
+    hwnd = create(0, wc.lpszClassName, ".DEEP LABS | HANDSHAKE Freefall Command Centre | HS-038", 0x00CA0000, 100, 100, 760, 525, None, None, instance, None)
     if not hwnd:
         raise ctypes.WinError(ctypes.get_last_error())
 
@@ -218,8 +253,19 @@ def main(test_controls=None):
     child(hwnd, "BUTTON", "Stop Workshop", 554, 228, 166, 34, ID_WORKSHOP_STOP)
     child(hwnd, "STATIC", "Use Workshop.cmd for scoped code editing and reviewed Python execution.", 20, 268, 700, 22)
 
-    child(hwnd, "BUTTON", "RESERVE CHUTE  -  EMERGENCY STOP ALL MODES", 20, 310, 700, 48, ID_EMERGENCY)
-    child(hwnd, "STATIC", "Local controls only. Sessions expire automatically and clear on engine restart.", 20, 370, 700, 22)
+    child(hwnd, "STATIC", "VOICE", 20, 304, 110, 24)
+    child(hwnd, "STATIC", "", 135, 304, 585, 24, 4)
+    for cid, label, x in ((ID_VOICE_PTT, "Arm PTT (15m)", 20), (ID_VOICE_WAKE, "Arm Wake (15m)", 200), (ID_VOICE_STOP, "Stop Voice", 554)):
+        child(hwnd, "BUTTON", label, x, 332, 166, 36, cid)
+
+    child(hwnd, "BUTTON", "RESERVE CHUTE  -  EMERGENCY STOP ALL MODES (Ctrl+Alt+K)", 20, 388, 700, 48, ID_EMERGENCY)
+    child(hwnd, "STATIC", "Local controls only. Sessions expire automatically and clear on engine restart.", 20, 448, 700, 22)
+
+    if test_controls is None:
+        reghotkey(hwnd, HK_KILL_PAUSE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_PAUSE)
+        reghotkey(hwnd, HK_KILL_K, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_K)
+        reghotkey(hwnd, HK_VOICE_PTT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+        _hotkeys_registered = True
 
     refresh()
     timer(hwnd, 1, 1000, None)
