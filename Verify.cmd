@@ -30,6 +30,8 @@ if errorlevel 1 goto failed
 if errorlevel 1 goto failed
 "%~dp0runtime\python.exe" -I -B "%~dp0engine\test_voice_control.py"
 if errorlevel 1 goto failed
+"%~dp0runtime\python.exe" -I -B "%~dp0engine\test_voice_dispatcher.py"
+if errorlevel 1 goto failed
 "%~dp0runtime\python.exe" -I -B "%~dp0verify_mcp.py"
 if errorlevel 1 goto failed
 echo HS-038 FREEFALL OFFLINE VERIFICATION PASS

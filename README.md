@@ -43,6 +43,7 @@ When another window interrupts an active desktop workflow mid-action, **HANDSHAK
 - **Local Push-to-Talk & Timed Wake Word:** Uses Win32 `winmm.dll` bounded PCM capture (graceful fail-closed probe when zero microphones are connected), optional offline `faster-whisper` (`tiny.en` INT8, raw `float32` PCM bypass) + built-in Windows `System.Speech` grammar fallback, and strict RMS silence gating.
 - **Unconditional Phonetic Emergency Stop:** Catches spoken stop aliases (including homophones like `"reserve shoot"`, `"reserve chute"`, `"emergency stop"`, and `"abort all"`) even when voice mode is disarmed.
 - **OS-Wide Win32 Hardware Kill Switch (`RegisterHotKey`):** Pressing **`Ctrl+Alt+K`** or **`Ctrl+Shift+Pause`** anywhere on Windows triggers `Reserve Chute` immediately (`~5 ms` observed), locking Hands, Vision, Workshop, and Voice simultaneously.
+- **Voice-to-Workflow Dispatcher (`engine/voice_dispatcher.py`, Ep. 4 Finale):** Routes natural speech (*"Find files named bob"*, *"Open Gmail and email John"*) across four strict safety tiers (`READONLY`, `REVERSIBLE`, `IRREVERSIBLE_CONFIRM`, and `EMERGENCY`), blocking automatic blind `Send` clicks behind an explicit confirmation rail and auto-clearing pending drafts on `Reserve Chute`.
 
 ---
 
@@ -74,6 +75,7 @@ engine/handshake_engine.py  (0.7.0-freefall — 53 tools)
    ├── engine/session_auth.py + authorization.py   (Win32 mutex + timed sessions + epochs)
    ├── engine/focus_guard.py                       (target binding, thief telemetry, bounded recovery)
    ├── engine/voice_control.py                     (WinMM mic probe, PTT / Wake Word, phonetic kill)
+   ├── engine/voice_dispatcher.py                  (Voice-to-Workflow router + Confirm-Before-Send rail)
    ├── engine/desktop_tools.py + win32_native.py   (multi-monitor vision, UIA & SendInput)
    ├── engine/power_tools.py                       (clipboard, search, fetch, drafts, media)
    └── engine/developer_mode.py                    (scoped edits + Job Object runner)
@@ -91,7 +93,7 @@ command-centre/command_centre.py  (Native Win32 local UI + RegisterHotKey Reserv
 py -3.13 -m venv runtime
 .\runtime\Scripts\python.exe -m pip install -r requirements.txt
 
-# 2. Run all 16 offline test suites + 53-tool MCP security regression
+# 2. Run all 17 offline test suites + 53-tool MCP security regression
 .\Verify.cmd
 
 # 3. Run SHA-256 preflight & path checks (requires all stops latched)
@@ -103,7 +105,8 @@ py -3.13 -m venv runtime
 
 ## Release History
 
-- **`Local Voice & Hardware Kill Switch` (HS-038 Ep. 3 / v1.0 milestone):** Added `voice_control.py` (WinMM capture, Whisper INT8 + `System.Speech` offline dispatch, phonetic emergency stop aliases), OS-wide `Ctrl+Alt+K` / `Ctrl+Shift+Pause` `RegisterHotKey` Reserve Chute inside `command_centre.py`, updated SHA-256 tamper pins in `Start-HS038.py`, and `test_voice_control.py` (`16` offline suites).
+- **`Skydive With Rails — Voice Workflows & Confirm Gates` (HS-040 Ep. 4 / `v1.0` Finale):** Added `voice_dispatcher.py` (tiered `READONLY` / `REVERSIBLE` / `IRREVERSIBLE_CONFIRM` routing for safe file search + Gmail Compose drafts with confirm-before-send rails), Bluetooth HFP first-packet handshake + `normalize_pcm_gain` auto-gain, updated `Start-HS038.py` SHA-256 pins, and `test_voice_dispatcher.py` (`17` offline suites).
+- **`Local Voice & Hardware Kill Switch` (HS-038 Ep. 3):** Added `voice_control.py` (WinMM capture, Whisper INT8 + `System.Speech` offline dispatch, phonetic emergency stop aliases), OS-wide `Ctrl+Alt+K` / `Ctrl+Shift+Pause` `RegisterHotKey` Reserve Chute inside `command_centre.py`, updated SHA-256 tamper pins in `Start-HS038.py`, and `test_voice_control.py` (`16` offline suites).
 - **`Focus-Lock & Bounded Recovery` (HS-038 Ep. 2 upgrade):** Added `focus_guard.py`, `AttachThreadInput` + `GetGUIThreadInfo` focus verification, per-character zero-duplicate resume with `SendInput` key dwell, anti-tug-of-war rapid re-steal abort, and `test_focus_guard.py` (`15` offline suites).
 - **`v0.7.0-freefall` (HS-038):** Modular engine refactor, timed Freefall sessions + Reserve Chute, native Win32 Command Centre, multi-monitor capture, and 53 MCP tools (`demo/hs038-freefall-demo.mp4`).
 - **`v0.5.1-alpha`:** PowerShell/WinForms Command Centre & single-use arming prototype.
