@@ -17,12 +17,14 @@ ENGINE = ROOT / "engine/handshake_engine.py"
 CLIENT = HOME / "Downloads/tunnel-client-v0.0.23-windows-amd64/tunnel-client.exe"
 OLD = HOME / "HANDSHAKE/Start-HANDSHAKE.ps1"
 PINS = {
-    ENGINE: "1C4BCBE5E573623E184582D102317A2CD1A8C4472136D20CAA9EFDA1795A1861",
+    ENGINE: "6C41240AF38D12F5F74630A22C8A04DD7F5972A7CC8D00F7380FDAA0DDFD7FF2",
     ENGINE.with_name("authorization.py"): "02A9596777517A5038BD7F44CCEDDC2A3545DDEEA2F75526AE6A9B4DA41ECDAB",
     ENGINE.with_name("session_auth.py"): "38AEA2FA2F5F00A846889469EA260A17E2526B6CDA18C94EE74295B82FFA65A6",
-    ENGINE.with_name("win32_native.py"): "9A10ADF2D1EFD43C12EE547AA44326122F24F92D448B1EDA9E921FC6082CA1F6",
-    ENGINE.with_name("control_core.py"): "FF31F47205B3E22FEA4DB2C3540F3387E952E91B2967AA9C0F866AB46E5EA55C",
-    ENGINE.with_name("desktop_tools.py"): "DF0FEC3E583C6442E1FA29442E58C3790E5485A0B0A191BF7DD25CDD32EB2244",
+    ENGINE.with_name("win32_native.py"): "A9542820D0FF992FAFB88C0ABF6D78C47928AFE339DAA14DF8CDE692F7024F42",
+    ENGINE.with_name("focus_guard.py"): "1B1C4DBA251AFA89FAE4A2F21572F06BF2859327623C29E47F69F9A2575CD9FB",
+    ENGINE.with_name("voice_control.py"): "8181563B4D5C14A024E5B699CD4703FB78BB7FB61335456D52B6837A49E2C325",
+    ENGINE.with_name("control_core.py"): "2531D9FDBCF4801C9F9FE8CA769F0C2C3D5F6EC7E7324648BF7C7C035E9EBC25",
+    ENGINE.with_name("desktop_tools.py"): "174E5B7B0BB64C05B093432D0BBF808E4D1DB5EA3D7F21E6D68FF081058B9D7A",
     ENGINE.with_name("power_tools.py"): "BAFA3F8954E5FB85813EEE9574C48424FD8AEF0D39FE90440B81E03295961CA1",
     ENGINE.with_name("desktop_awareness.py"): "971BF209640B1C665C8D6DA04E82F090A6E04438E11C27B087D4ED98E3888D41",
     ENGINE.with_name("desktop_controls_worker.py"): "E1279D4D5B982D62F61F404956594F60764D7F61F837CD8C4F696325A72B80F6",
@@ -34,7 +36,7 @@ PINS = {
     ENGINE.with_name("project_manifest.py"): "B10125866FC328A9F008BF2111C28BFCD5296D40CDEADF36ADA5D521067BEC77",
     ENGINE.with_name("developer_mode.py"): "9B4A922ADBA46A26657AA9BD014B337EBB7ACF8E902CDE6ED27571ADEEEF7A97",
     ENGINE.with_name("review_worker.py"): "B8BCED0F5406879EEDAB5CDC3F6227F80E73E199BB13596150C142EFB401B9C5",
-    ROOT / "command-centre/command_centre.py": "B6FB20A6BC53079E7DF6E9E11961D9D959DA89AAAE3C5F34E85F39269CFBB3BB",
+    ROOT / "command-centre/command_centre.py": "D02268FC665A90A77D76582C31187A805C3F561881A81776B8146C74161D056D",
     CLIENT: "C1A06B0EE0F6F5C50EEF66069D97A1936188420717F20F9461E39D5F127932A4",
     PY: "7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203",
 }
@@ -47,9 +49,9 @@ def require(ok, msg):
 
 def stops():
     config = ROOT / "config"
-    for name in ("hands.disabled", "vision.disabled", "developer.disabled"):
+    for name in ("hands.disabled", "vision.disabled", "developer.disabled", "voice.disabled"):
         require((config / name).is_file(), "Missing " + name + ". Use Reserve Chute / Emergency Stop.")
-    for grant in ("hands.armed", "hands.session.json", "vision.session.json", "developer.grant.json"):
+    for grant in ("hands.armed", "hands.session.json", "vision.session.json", "developer.grant.json", "voice.session.json"):
         require(not (config / grant).exists(), f"Active grant {grant} present. Stop locally first.")
 
 
