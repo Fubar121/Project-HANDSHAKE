@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import subprocess
 import sys
 from ctypes import wintypes as W
 from datetime import datetime, timezone
@@ -108,6 +109,51 @@ WM_HOTKEY = 0x0312
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x4000
 VK_PAUSE, VK_K, VK_SPACE = 0x13, 0x4B, 0x20
 _hotkeys_registered = False
+_voice_proc = None
+
+
+def _start_voice_listener():
+    global _voice_proc
+    if not _hotkeys_registered or ctl is None:
+        return
+    if _voice_proc is not None and _voice_proc.poll() is None:
+        return
+    root = Path(ctl.config).parent
+    listener = root / "engine" / "voice_listener.py"
+    if not listener.is_file():
+        return
+    py313 = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "Programs" / "Python" / "Python313" / "python.exe"
+    py_exe = py313 if py313.is_file() else Path(sys.executable)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    _voice_proc = subprocess.Popen(
+        [str(py_exe), "-I", "-B", str(listener), "--root", str(root)],
+        cwd=str(root),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+
+
+def _stop_voice_listener():
+    global _voice_proc
+    if ctl is not None and _hotkeys_registered:
+        for name in ("voice.live.json", "voice.ptt.trigger"):
+            (Path(ctl.config) / name).unlink(missing_ok=True)
+    if _voice_proc is not None and _voice_proc.poll() is None:
+        try:
+            _voice_proc.terminate()
+        except OSError:
+            pass
+    _voice_proc = None
+
+
+def _trigger_ptt_hotkey():
+    if not _hotkeys_registered or ctl is None:
+        return
+    if ctl.status().get("voice_active", False):
+        _start_voice_listener()
+        (Path(ctl.config) / "voice.ptt.trigger").write_bytes(b"1")
 
 
 def child(hwnd, kind, label, x, y, w, h, cid=0):
@@ -169,15 +215,19 @@ def action(hwnd, cid: int):
     elif cid == ID_WORKSHOP_STOP:
         ctl.disable_workshop()
     elif cid == ID_VOICE_PTT:
-        if confirm(hwnd, "Enable Push-to-Talk voice window (15m)?\n\nHold Ctrl+Alt+Space to speak; Reserve Chute stays active via Ctrl+Alt+K."):
+        if confirm(hwnd, "Enable Push-to-Talk voice window (15m)?\n\nHold or tap Ctrl+Alt+Space to speak; Reserve Chute stays active via Ctrl+Alt+K."):
             ctl.start_voice(mode="ptt", minutes=15)
+            _start_voice_listener()
     elif cid == ID_VOICE_WAKE:
-        if confirm(hwnd, "Enable Wake Word ('Handshake', 15m)?\n\nOpens a brief listening window only after hearing 'Handshake'. Say 'Reserve Chute' or hit Ctrl+Alt+K to stop anytime."):
+        if confirm(hwnd, "Enable Wake Word ('Handshake', 15m)?\n\nListens continuously offline and triggers on 'Handshake'. Say 'Reserve Chute' or hit Ctrl+Alt+K to stop anytime."):
             ctl.start_voice(mode="wake", minutes=15)
+            _start_voice_listener()
     elif cid == ID_VOICE_STOP:
         ctl.disable_voice()
+        _stop_voice_listener()
     elif cid == ID_EMERGENCY:
         ctl.emergency()
+        _stop_voice_listener()
     refresh()
 
 
@@ -188,10 +238,12 @@ def wndproc(hwnd, msg, wparam, lparam):
             hk_id = int(wparam)
             if hk_id in (HK_KILL_PAUSE, HK_KILL_K):
                 ctl.emergency()
+                _stop_voice_listener()
                 ctl._record("hardware_kill_hotkey", hotkey_id=hk_id)
                 refresh()
                 return 0
             if hk_id == HK_VOICE_PTT:
+                _trigger_ptt_hotkey()
                 ctl._record("voice_ptt_hotkey", active=ctl.status().get("voice_active", False))
                 refresh()
                 return 0
@@ -213,6 +265,7 @@ def wndproc(hwnd, msg, wparam, lparam):
             return brush
         if msg == 2:
             killtimer(hwnd, 1)
+            _stop_voice_listener()
             if _hotkeys_registered:
                 for hk_id in (HK_KILL_PAUSE, HK_KILL_K, HK_VOICE_PTT):
                     unreghotkey(hwnd, hk_id)
@@ -268,6 +321,8 @@ def main(test_controls=None):
         _hotkeys_registered = True
 
     refresh()
+    if _hotkeys_registered and ctl.status().get("voice_active", False):
+        _start_voice_listener()
     timer(hwnd, 1, 1000, None)
     if test_controls is not None:
         settext(hwnd, "HS-038 | TEMPORARY UI TEST (no live controls)")

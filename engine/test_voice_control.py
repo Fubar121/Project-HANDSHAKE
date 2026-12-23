@@ -136,6 +136,66 @@ class VoiceControlTests(unittest.TestCase):
         self.assertIn("device_count", info)
         self.assertIsInstance(info["devices"], list)
 
+    def test_wake_aliases_and_live_listener_dispatch(self):
+        import time
+        import voice_listener as vl
+        from session_auth import SessionAuth
+        from voice_dispatcher import VoiceDispatcher
+
+        split_wake = vc.parse_voice_intent("um hand shake open calculator", require_wake=True)
+        self.assertEqual(split_wake["intent"], "assistant_command")
+        self.assertTrue(split_wake["wake_triggered"])
+        self.assertEqual(split_wake["command_text"], "open calculator")
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cfg = root / "config"
+            cfg.mkdir()
+            log = root / "logs" / "voice-listener.jsonl"
+            ctl = Controls(cfg, root / "command-centre.jsonl", r"Global\Test.LiveVoice.Mutex")
+            ctl.start_voice("wake", 15)
+            vl.write_live_status(cfg, state="WAKE_ARMED", mode="wake", last_heard="Handshake", wake_remaining_s=7.0)
+            st = ctl.status()
+            self.assertIn("WAKE HEARD!", st["voice"])
+
+            ctl.disable_voice()
+            self.assertFalse((cfg / vl.LIVE_STATE_FILENAME).exists())
+
+            launched = []
+            auth = SessionAuth(cfg)
+            auth.enable_hands(15)
+            disp = VoiceDispatcher(root=root, auth=auth, launch_app_fn=lambda app: launched.append(app) or {"launched": app})
+
+            class FakeTranscriber:
+                def __init__(self, txt):
+                    self.txt = txt
+
+                def transcribe_pcm(self, pcm_bytes, sample_rate=16000):
+                    return {"backend": "mock", "text": self.txt, "latency_ms": 5.0}
+
+            cap = {"pcm_bytes": b"\x10\x27" * 3200, "duration_s": 0.4, "raw_peak": 500}
+            w = vl.process_utterance(
+                capture=cap,
+                mode="wake",
+                wake_armed=False,
+                transcriber=FakeTranscriber("Hand shake."),
+                dispatcher=disp,
+                log_path=log,
+            )
+            self.assertEqual(w["outcome"], "wake_armed")
+            self.assertTrue(w["wake_armed"])
+
+            cmd = vl.process_utterance(
+                capture=cap,
+                mode="wake",
+                wake_armed=True,
+                transcriber=FakeTranscriber("open notepad"),
+                dispatcher=disp,
+                log_path=log,
+            )
+            self.assertEqual(cmd["outcome"], "dispatched")
+            self.assertEqual(launched, ["notepad"])
+
 
 if __name__ == "__main__":
     print("HS-039 | voice control, wake word, and reserve chute regression")

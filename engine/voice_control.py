@@ -57,10 +57,17 @@ KILL_PHRASES = (
 )
 
 WAKE_ALIASES = (
+    "hey handshakes",
     "hey handshake",
+    "hey hand shake",
+    "okay handshake",
+    "okay hand shake",
     "ok handshake",
+    "ok hand shake",
     "handshakes",
+    "hand shakes",
     "handshake",
+    "hand shake",
 )
 
 STATUS_PHRASES = (
@@ -224,13 +231,10 @@ def parse_voice_intent(transcript: str, confidence: float | None = None, require
     stripped = norm
     wake_hit = False
     for alias in WAKE_ALIASES:
-        if norm == alias:
+        m_wake = re.search(rf"(?:^|\b){re.escape(alias)}(?:\b|$)(.*)", norm)
+        if m_wake:
             wake_hit = True
-            stripped = ""
-            break
-        if norm.startswith(alias + " "):
-            wake_hit = True
-            stripped = norm[len(alias) + 1 :].strip()
+            stripped = m_wake.group(1).strip()
             break
 
     base["wake_triggered"] = wake_hit
@@ -266,7 +270,7 @@ def parse_voice_intent(transcript: str, confidence: float | None = None, require
     }
 
 
-def compute_pcm_stats(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE, rms_threshold: float = 240.0) -> dict:
+def compute_pcm_stats(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE, rms_threshold: float = 110.0) -> dict:
     """Measure RMS amplitude and speech activity from 16-bit mono PCM bytes."""
     n_samples = len(pcm_bytes) // 2
     if n_samples <= 0:
@@ -334,7 +338,7 @@ def capture_pcm_chunk(
     stop_event: threading.Event | None = None,
     sample_rate: int = SAMPLE_RATE,
     silence_stop_s: float = 1.2,
-    rms_threshold: float = 240.0,
+    rms_threshold: float = 110.0,
 ) -> dict:
     """Capture bounded 16 kHz mono PCM from a WinMM microphone device."""
     info = list_capture_devices()
@@ -406,7 +410,7 @@ def capture_pcm_chunk(
                             last_voice_t = first_packet_at
                         captured.extend(rec)
                         st = compute_pcm_stats(rec, sample_rate=sample_rate, rms_threshold=rms_threshold)
-                        if not st["is_silent"]:
+                        if st["rms"] >= rms_threshold:
                             heard_voice = True
                             last_voice_t = time.perf_counter()
                     hdr.dwBytesRecorded = 0

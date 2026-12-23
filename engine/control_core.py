@@ -90,8 +90,25 @@ class Controls:
         self._record("voice_session_started", voice_mode=mode, minutes=minutes)
         return grant
 
+    def _clear_voice_live(self):
+        for name in ("voice.live.json", "voice.ptt.trigger"):
+            (self.config / name).unlink(missing_ok=True)
+
+    def _read_voice_live(self) -> dict | None:
+        live_path = self.config / "voice.live.json"
+        if not live_path.is_file() or live_path.is_symlink():
+            return None
+        try:
+            data = json.loads(live_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and 0.0 <= (self.clock() - float(data.get("updated_at", 0.0))) <= 12.0:
+                return data
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
     def disable_voice(self):
         self.voice.disable()
+        self._clear_voice_live()
         self._record("voice_disabled")
 
     def disable_workshop(self):
@@ -123,6 +140,7 @@ class Controls:
         for stop in (self.hs, self.vs, self.ds):
             attempt(stop.name, lambda p=stop: self._flag(p))
         attempt("voice", self.voice.disable)
+        attempt("voice_live", self._clear_voice_live)
         try:
             with self.mutex(self.config, name=self.workshop_mutex):
                 attempt("developer.disabled", lambda: self._flag(self.ds))
@@ -171,7 +189,16 @@ class Controls:
         if v["voice_disabled"]:
             voice = f"DISABLED ({mic_note}) | Kill Hotkey: Ctrl+Alt+K"
         elif v["voice_active"]:
-            voice = f"{v['voice_mode'].upper()} ACTIVE | {self._fmt(v['voice_seconds_remaining'])} left | {mic_note}"
+            live = self._read_voice_live()
+            if live:
+                if live.get("state") == "WAKE_ARMED":
+                    rem_w = int(round(float(live.get("wake_remaining_s", 0.0))))
+                    hint = f"WAKE HEARD! Speak command ({rem_w}s)"
+                else:
+                    hint = str(live.get("last_action") or live.get("state") or "Listening")
+                voice = f"{v['voice_mode'].upper()} LIVE | {self._fmt(v['voice_seconds_remaining'])} | {hint[:42]}"
+            else:
+                voice = f"{v['voice_mode'].upper()} ACTIVE | {self._fmt(v['voice_seconds_remaining'])} left | {mic_note}"
         else:
             voice = f"INACTIVE ({mic_note}) | Kill Hotkey: Ctrl+Alt+K"
         return {
