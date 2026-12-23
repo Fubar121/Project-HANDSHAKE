@@ -159,6 +159,8 @@ def engine_status() -> dict:
             "bounded_focus_recovery": True,
             "voice_push_to_talk": True,
             "voice_wake_word": True,
+            "voice_workflow_dispatch": True,
+            "confirm_before_send_rail": True,
             "hardware_kill_hotkey": True,
             "web_search_and_fetch": True,
             "message_drafts": True,

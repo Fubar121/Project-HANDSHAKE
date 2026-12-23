@@ -290,6 +290,22 @@ def compute_pcm_stats(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE, rms_thre
     }
 
 
+def normalize_pcm_gain(pcm_bytes: bytes, target_peak: int = 14000, min_peak: int = 180, max_gain: float = 16.0) -> bytes:
+    """Boost quiet microphone captures (e.g. Bluetooth HFP) safely without clipping loud audio."""
+    n_samples = len(pcm_bytes) // 2
+    if n_samples <= 0:
+        return pcm_bytes
+    samples = struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2])
+    peak = max((abs(s) for s in samples), default=0)
+    if peak < min_peak or peak >= target_peak:
+        return pcm_bytes
+    gain = min(float(max_gain), target_peak / float(peak))
+    if gain <= 1.05:
+        return pcm_bytes
+    boosted = [max(-32767, min(32767, int(round(s * gain)))) for s in samples]
+    return struct.pack(f"<{n_samples}h", *boosted)
+
+
 def read_wav_pcm16(wav_path: Path) -> tuple[bytes, int]:
     """Read mono 16-bit PCM bytes cleanly from a WAV file (zero third-party decoder deps)."""
     with wave.open(str(wav_path), "rb") as wf:
@@ -360,6 +376,7 @@ def capture_pcm_chunk(
 
     captured = bytearray()
     started = time.perf_counter()
+    first_packet_at = None
     last_voice_t = started
     heard_voice = False
     stop_reason = "max_duration"
@@ -369,7 +386,8 @@ def capture_pcm_chunk(
             raise RuntimeError("waveInStart failed.")
         while True:
             now = time.perf_counter()
-            if (now - started) >= max_cap:
+            elapsed = (now - first_packet_at) if first_packet_at is not None else 0.0
+            if (now - started) >= (max_cap + 3.0) or (first_packet_at is not None and elapsed >= max_cap):
                 stop_reason = "max_duration"
                 break
             if stop_event is not None and stop_event.is_set():
@@ -383,6 +401,9 @@ def capture_pcm_chunk(
                 if hdr.dwFlags & WHDR_DONE:
                     rec = bytes(buf.raw[: hdr.dwBytesRecorded])
                     if rec:
+                        if first_packet_at is None:
+                            first_packet_at = time.perf_counter()
+                            last_voice_t = first_packet_at
                         captured.extend(rec)
                         st = compute_pcm_stats(rec, sample_rate=sample_rate, rms_threshold=rms_threshold)
                         if not st["is_silent"]:
@@ -402,12 +423,15 @@ def capture_pcm_chunk(
             WINMM.waveInUnprepareHeader(hwave, ctypes.byref(hdr), ctypes.sizeof(hdr))
         WINMM.waveInClose(hwave)
 
-    pcm_bytes = bytes(captured)
+    pcm_bytes = normalize_pcm_gain(bytes(captured), target_peak=16000, min_peak=100, max_gain=24.0)
     stats = compute_pcm_stats(pcm_bytes, sample_rate=sample_rate, rms_threshold=rms_threshold)
+    raw_stats = compute_pcm_stats(bytes(captured), sample_rate=sample_rate, rms_threshold=rms_threshold)
     return {
         "pcm_bytes": pcm_bytes,
         "sample_rate": sample_rate,
         "stop_reason": stop_reason,
+        "raw_rms": raw_stats["rms"],
+        "raw_peak": raw_stats["peak"],
         **stats,
     }
 
@@ -597,11 +621,27 @@ class VoiceController:
     def process_wav(self, wav_path: Path, mode: str = "ptt") -> dict:
         """Process a captured or test 16kHz WAV file cleanly and enforce emergency-first routing."""
         pcm, sr = read_wav_pcm16(wav_path)
-        stats = compute_pcm_stats(pcm, sample_rate=sr)
+        stats = compute_pcm_stats(pcm, sample_rate=sr, rms_threshold=110.0)
         if stats["is_silent"]:
             return {"status": "ignored_silence", **stats}
 
-        asr = transcribe_wav_local(wav_path, backend=self.backend)
+        # Auto-boost quiet Bluetooth HFP WAVs into a temporary normalized WAV when peak < 4000
+        target_wav = wav_path
+        tmp_boost = None
+        if stats["peak"] < 4000:
+            boosted = normalize_pcm_gain(pcm, target_peak=16000, min_peak=100, max_gain=24.0)
+            if boosted is not pcm:
+                fd, tmp_name = tempfile.mkstemp(prefix="hs-agc-", suffix=".wav")
+                os.close(fd)
+                tmp_boost = Path(tmp_name)
+                write_wav_pcm16(tmp_boost, boosted, sample_rate=sr)
+                target_wav = tmp_boost
+
+        try:
+            asr = transcribe_wav_local(target_wav, backend=self.backend)
+        finally:
+            if tmp_boost is not None:
+                tmp_boost.unlink(missing_ok=True)
         intent = parse_voice_intent(
             asr.get("text", ""),
             confidence=asr.get("confidence"),
